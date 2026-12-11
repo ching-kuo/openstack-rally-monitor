@@ -565,9 +565,9 @@ click==8.5.0 \
     # via
     #   flask
     #   os-faults
-cliff==4.16.0 \
-    --hash=sha256:6739e39df0b0c9424787964141c60eee9a533ed0bc3c364857c716fcb666f871 \
-    --hash=sha256:85314ad49bd62f90a51094d4e31b1cb4d3b92fb83cb3935eeba0236c32839e75
+cliff==4.17.0 \
+    --hash=sha256:3ad61eee415a48784b42d88bdae4e17eef2a704ef64dbc529bb7936f68f0a200 \
+    --hash=sha256:ec05548a84b3e0c270dc13bf7a42a4ca53db9cd09e77d7374a122c1a3137513d
     # via
     #   gnocchiclient
     #   osc-lib
@@ -1469,9 +1469,9 @@ oauthlib==4.0.1 \
     --hash=sha256:3d73febdb6faa00f277c81fb04be7b7586fb96fc3b7f0b9c772dada69a25ede7 \
     --hash=sha256:498a298876e996301950a5b053d12c31628bb7b895db03666430c69ce182eb61
     # via requests-oauthlib
-openstacksdk==4.21.0 \
-    --hash=sha256:8890c6ff4a41cbfef1ccbac810c16f11877d9430d9724d999921e5ef557c4daf \
-    --hash=sha256:c6c95ae35b93edf66bba9826391b490b1975cd971fba3968f8926b8b7c6fb2c6
+openstacksdk==4.25.0 \
+    --hash=sha256:23c3157032d142e2b6ad5e7582a307cbc513b240509ee2dfdcc8dea8773d2096 \
+    --hash=sha256:a7eb1c330128d9fd776e57449e53e9949d1f7a6d53dd95525b3bbc9c2a686143
     # via
     #   osc-lib
     #   python-ironicclient
@@ -2118,9 +2118,9 @@ python-octaviaclient==3.15.0 \
     --hash=sha256:b099024634386fa243b4554fd5ec7996cb02df337c6dc413a4a3ff8475aeaa3b \
     --hash=sha256:fe00fd2220ed7e5950ea4cd5b4bb9770acfa0d63d482eed52c4e132050f85542
     # via rally-openstack
-python-openstackclient==10.5.0 \
-    --hash=sha256:a31f7dfa25650bea045df42f3301677b344f2dd6cf9193d2531fe2725132685b \
-    --hash=sha256:a9c77b8d2b53a9413794daa5d60cbb4fa669af64799b704cfb96d75f2e002e8e
+python-openstackclient==10.6.0 \
+    --hash=sha256:1b1f321820fb7a9f94f8119cd80827ab2e55da1afbff2eb8eb50f570d65f3d1c \
+    --hash=sha256:abca80ab04e40c3045dcedeff55620b58ceb1a5cdb96f437be79f4add64d11b6
     # via
     #   -r requirements.in
     #   python-octaviaclient
@@ -2558,6 +2558,7 @@ typing-extensions==4.16.0 \
     #   alembic
     #   keystoneauth1
     #   kubernetes
+    #   openstacksdk
     #   os-service-types
     #   oslo-context
     #   pydantic
