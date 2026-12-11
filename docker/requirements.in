@@ -52,4 +52,4 @@ gunicorn==26.2.0
 # re-check the deployment/task commands run_tests.sh calls and their output.
 rally-openstack==4.1.0
 rally==5.2.0
-python-openstackclient==10.5.0
+python-openstackclient==10.6.0
