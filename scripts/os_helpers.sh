@@ -2,33 +2,26 @@
 # ==============================================================================
 # Shared helpers (source-only)
 # ==============================================================================
-# Sourced by every entry script (and by rgw_helpers.sh) so the service-set
+# Sourced by every entry script but entrypoint.sh (and by rgw_helpers.sh) so the service-set
 # parsing, the lock paths, the run-as-rally guard, curl_config_quote, the
 # cleanup_metrics.json seed and the OpenStack list -> validate -> filter path
 # (os_list_rally_resources) each exist exactly once.
 
 # The monitored service set is configurable via RALLY_SERVICES (comma-separated).
-# parse_rally_services normalizes it (trim/lowercase/drop-empties/dedupe, then
+# parse_rally_services normalizes it (strip all whitespace/lowercase/drop-empties/dedupe, then
 # drop any token not matching the ^[a-z0-9_-]+$ allowlist, order preserved);
 # the same parsing rules are mirrored in api_health_check.py's
 # parse_rally_services and health_fallback_filter.jq (health_check.sh's
 # all-down fallback) -- keep the three in sync. The allowlist is
 # path-traversal hardening: service names index rally/scenarios/<name>.yaml and
-# runs/<ts>/<name>.html, so a token like "../etc" must never survive. A
-# configured service with no rally/scenarios/<name>.yaml still logs a SKIP in
-# run_tests.sh::run_service_tests (the operator's signal for a typo'd name);
-# build_summary then reports it "skipped".
+# runs/<ts>/<name>.html, so a token like "../etc" must never survive.
 DEFAULT_RALLY_SERVICES="keystone,nova,neutron,glance,cinder,swift"
 
 parse_rally_services() {
-    # Echo the normalized service list, one per line, preserving operator order.
-    # Reads $1 (the raw RALLY_SERVICES string). Falls back to the default when
-    # the input is unset/empty or normalizes to nothing (including when every
-    # token is dropped by the allowlist).
-    local raw="${1:-}"
-    [[ -n "${raw}" ]] || raw="${DEFAULT_RALLY_SERVICES}"
+    # Print the normalized form of $1, one service per line. Falls back to the
+    # default when nothing survives (unset, empty, or every token dropped).
     local out
-    out=$(printf '%s' "${raw}" | tr ',' '\n' | tr '[:upper:]' '[:lower:]' \
+    out=$(printf '%s' "${1:-}" | tr ',' '\n' | tr '[:upper:]' '[:lower:]' \
         | awk '{ gsub(/[[:space:]]/, ""); if ($0 ~ /^[a-z0-9_-]+$/ && !seen[$0]++) print }')
     [[ -n "${out}" ]] || out=$(printf '%s' "${DEFAULT_RALLY_SERVICES}" | tr ',' '\n')
     printf '%s\n' "${out}"
@@ -49,6 +42,20 @@ CLEANUP_LOCK_FILE="${CLEANUP_LOCK_FILE:-/rally/logs/rally-cleanup.lock}"
 # announce.sh's state lock (not an env override; it follows RESULTS_DIR).
 # shellcheck disable=SC2034  # used by announce.sh and init_state.sh
 ANNOUNCE_LOCK_FILE="${RESULTS_DIR:-/results}/.announce.lock"
+
+# jq predicate over a run summary: true when the run is all green. Used by
+# announce.sh (auto-clear) and run_lib.sh::record_smoke_result (uptime, notify).
+# The empty-services and .error checks guard against the deployment_setup_failed
+# summary shape (services: {}, error: "deployment_setup_failed") — `jq all(...)`
+# returns true on empty input, which would silently erase the very banner the
+# operator posted to explain the failure. KEEP IN SYNC with
+# exporter/rally_exporter.py and dashboard/js/status.js via testdata/run_status_cases.json.
+# shellcheck disable=SC2034  # used by announce.sh and run_lib.sh
+ALL_GREEN_PREDICATE='
+    (.services | length) > 0
+    and (.error // null) == null
+    and ([.services[].status] | any(. == "passed") and all(. == "passed" or . == "skipped"))
+'
 
 # Escape a value for a double-quoted curl config string (backslash, quote,
 # newline), so it cannot end the string or start another directive. notify.sh
@@ -115,9 +122,7 @@ os_list_rally_resources() {
 
 # One jq pass that validates the shape (non-array output fails) and prints
 # "<id>\t<name>" per s_rally_*/c_rally_* entry. A null/missing Name counts as ""
-# (no match) rather than erroring the whole program, which used to zero the
-# count for its resource type. A matching entry whose ID is not a non-empty
-# ^[A-Za-z0-9_-]+$ string fails the WHOLE listing: an empty ID would make
+# (no match). A matching entry whose ID is not a non-empty ^[A-Za-z0-9_-]+$ string fails the WHOLE listing: an empty ID would make
 # bash `read` (IFS=tab collapses a leading tab) shift the name into the ID
 # column, and a partial snapshot must never pass as complete. @tsv escapes
 # tabs/newlines inside names, so the name column cannot leak either.
@@ -136,7 +141,7 @@ _os_rally_rows() {
 
 # Write the "no scan yet" cleanup_metrics.json seed to $1, atomically, unless
 # the file exists. Returns 0 when it seeded, 1 when the file was present. One
-# definition for entrypoint.sh (boot) and run_lib.sh (publish safety net). A
+# definition for init_state.sh (boot) and run_lib.sh (publish safety net). A
 # seed is a healthy "nothing scanned yet" state; the exporter treats a
 # missing or corrupt file as a failed scan.
 seed_cleanup_metrics() {

@@ -22,7 +22,6 @@ def announce_errors() -> float:
 # ---------------------------------------------------------------------------
 
 class TestLoadAnnouncements:
-    # A valid file is covered through update_metrics in TestAnnouncementMetrics.
     def test_absent_file_returns_default_no_error(self, results_dir):
         """Absence is the normal pre-first-post state: no error counter bump."""
         before = announce_errors()
@@ -46,7 +45,7 @@ class TestLoadAnnouncements:
      for case in ANNOUNCEMENT_CASES["cases"]],
 )
 def test_is_announcement_active(rec, expected):
-    assert am.is_announcement_active(rec, ANNOUNCEMENT_CASES["now_ms"]) is expected
+    assert am.is_announcement_active(rec, ANNOUNCEMENT_CASES["now_ms"] / 1000) is expected
 
 
 # ---------------------------------------------------------------------------
@@ -66,38 +65,30 @@ class TestAnnouncementMetrics:
     def test_unusable_file_emits_zeros(self, results_dir, contents):
         if contents is not None:
             (results_dir / "announcement-state.json").write_text(contents)
-        before = announce_errors()
         exporter.update_metrics()
         output = metrics_output()
         for line in ZEROS:
             assert line in output
-        if contents is None:
-            assert announce_errors() == before  # absence is not an error
 
-    # (type, effective_from offset, expires_at offset) in seconds from now;
-    # the record is built in the test body so the times are relative to when
-    # the test runs, not to collection time.
+    # expires_in is in seconds from now; the record is built in the test body so
+    # the time is relative to when the test runs, not to collection time.
     @pytest.mark.parametrize(
-        ("rec_type", "starts_in", "expires_in", "line", "mode"),
+        ("rec_type", "expires_in", "line", "mode"),
         [
-            pytest.param("incident", None, None,
+            pytest.param("incident", None,
                          'rally_announcement_active{type="incident"} 1.0', 0,
                          id="active-incident-counted"),
-            pytest.param("scheduled", 3600, 7200,
-                         'rally_announcement_active{type="scheduled"} 0.0', 0,
-                         id="future-effective-from-not-counted"),
-            pytest.param("maintenance", None, -60,
+            pytest.param("maintenance", -60,
                          'rally_announcement_active{type="maintenance"} 0.0', 0,
                          id="past-expires-at-not-counted"),
-            pytest.param("maintenance", None, 3600,
+            pytest.param("maintenance", 3600,
                          'rally_announcement_active{type="maintenance"} 1.0', 1,
                          id="active-maintenance-sets-mode"),
         ],
     )
-    def test_record_drives_gauges(self, results_dir, rec_type, starts_in, expires_in, line, mode):
+    def test_record_drives_gauges(self, results_dir, rec_type, expires_in, line, mode):
         rec = make_announcement(
             rec_type=rec_type,
-            effective_from=None if starts_in is None else iso_offset(starts_in),
             expires_at=None if expires_in is None else iso_offset(expires_in),
         )
         state = {"announcements": [rec]}

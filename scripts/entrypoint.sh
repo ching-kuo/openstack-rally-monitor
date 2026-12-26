@@ -31,12 +31,9 @@ HEALTH_CHECK_TIMEOUT=$(normalize_timeout "${HEALTH_CHECK_TIMEOUT:-300}" "HEALTH_
 export HEALTH_CHECK_TIMEOUT
 EXPORTER_PORT=$(normalize_port "${EXPORTER_PORT}" "EXPORTER_PORT")
 DASHBOARD_PORT=$(normalize_port "${DASHBOARD_PORT}" "DASHBOARD_PORT")
-# Day counts: normalized here so a malformed value ("30d") cannot break
-# find/date/jq arithmetic mid-run, but never fatal -- values that ran before
-# validation existed must not crash-loop the container: out-of-range values
-# are clamped and a non-number falls back to the default, both with a
-# WARNING (the same policy health_check.sh and run_tests.sh apply). Exported
-# so cron (via rally_env) and the initial run see the normalized digits.
+# Day counts are never fatal: they are clamped or take the default
+# (_clamp_days, or_default). Exported so cron (via rally_env) and the initial
+# run see the normalized digits.
 UPTIME_WINDOW_DAYS=$(or_default normalize_days "${UPTIME_WINDOW_DAYS-}" 30 UPTIME_WINDOW_DAYS)
 RALLY_RESULTS_RETENTION_DAYS=$(or_default normalize_retention_days "${RALLY_RESULTS_RETENTION_DAYS-}" 7 RALLY_RESULTS_RETENTION_DAYS)
 PROVENANCE_RETENTION_DAYS=$(or_default normalize_provenance_days "${PROVENANCE_RETENTION_DAYS-}" 90 PROVENANCE_RETENTION_DAYS)
@@ -52,12 +49,10 @@ check_os_credentials
 # owns the directory: /rally (rally_env), /dashboard, /etc/cron.d. Everything
 # under the rally-writable /results and /rally/logs is created by
 # init_state.sh running as rally, so root never follows a symlink the rally
-# user could have planted there. os_helpers.sh: shared helpers.
-source "${SCRIPT_DIR}/os_helpers.sh"
+# user could have planted there.
 
-# Initialize Rally's ephemeral SQLite database as the rally user.
-# rally db recreate was removed from the Dockerfile build step because it ran
-# as root, creating /tmp/rally.sqlite owned by root and unwritable at runtime.
+# Initialize Rally's ephemeral SQLite database, as rally: a root-owned database
+# would be unwritable at runtime.
 log "Initializing Rally database..."
 su -s /bin/bash rally -c "rally db recreate" || {
     log "ERROR: Failed to initialize Rally database"
@@ -67,15 +62,14 @@ su -s /bin/bash rally -c "rally db recreate" || {
 # Detect volume ownership mismatch (can happen if an old volume pre-dates the
 # pinned UID in the Dockerfile). CAP_CHOWN is dropped so we cannot fix it here.
 # Log a warning with remediation steps; see CHANGELOG.md Migration Guide.
-_RALLY_UID=$(id -u rally 2>/dev/null || true)
+_RALLY_UID=$(id -u rally)
 _RESULTS_UID=$(stat -c '%u' "${RESULTS_DIR}" 2>/dev/null || true)
-if [[ -n "${_RALLY_UID}" && -n "${_RESULTS_UID}" && "${_RESULTS_UID}" != "${_RALLY_UID}" ]]; then
+if [[ -n "${_RESULTS_UID}" && "${_RESULTS_UID}" != "${_RALLY_UID}" ]]; then
     log "WARNING: ${RESULTS_DIR} is owned by UID ${_RESULTS_UID} but rally user is UID ${_RALLY_UID}"
     log "WARNING: Scripts will fail with Permission denied. Fix with a temporary container (see CHANGELOG.md):"
     log "  docker volume ls | grep rally-results   # find your volume name"
     log "  docker run --rm -v <volume>:/results busybox chown -R ${_RALLY_UID}:0 /results"
 fi
-unset _RALLY_UID _RESULTS_UID
 
 # Locks, repair of root-owned leftovers, first-boot JSON seeds and the idle
 # run_state.json reset.
@@ -94,24 +88,16 @@ su -s /bin/bash rally -c "RESULTS_DIR=${_safe_results_dir} /scripts/init_state.s
 # creates the new link INSIDE it -- root writing into the rally-writable
 # ${RESULTS_DIR} if rally turned a target into a directory. -n never
 # dereferences the destination, -T never treats it as a directory.
-ln -sfnT "${RESULTS_DIR}/results.json"            /dashboard/results.json
-ln -sfnT "${RESULTS_DIR}/history.json"            /dashboard/history.json
-# Thresholds for the dashboard's overdue hints, written by init_state.sh above.
-ln -sfnT "${RESULTS_DIR}/dashboard_config.json"   /dashboard/dashboard_config.json
-ln -sfnT "${RESULTS_DIR}/health.json"             /dashboard/health.json
-ln -sfnT "${RESULTS_DIR}/health_history.json"     /dashboard/health_history.json
-# Operator-announcement state. The symlink is unconditional; the target file
-# appears lazily on the first announce.sh post. serve.py's target.exists()
-# check 404s on the dangling symlink until then.
-ln -sfnT "${RESULTS_DIR}/announcement-state.json" /dashboard/announcement-state.json
-# Run-progress state, seeded to idle just above. Same lazy/atomic pattern.
-ln -sfnT "${RESULTS_DIR}/run_state.json"          /dashboard/run_state.json
+# announcement-state.json appears only on the first announce.sh post; serve.py's
+# target.is_file() check 404s on the dangling symlink until then.
+for name in results.json history.json dashboard_config.json health.json \
+        health_history.json announcement-state.json run_state.json; do
+    ln -sfnT "${RESULTS_DIR}/${name}" "/dashboard/${name}"
+done
 # Expose per-run directories so the dashboard can link to the generated Rally
 # HTML reports (/dashboard/runs/<TIMESTAMP>/<service>.html). serve.py gates this
 # behind a strict regex + RESULTS_ROOT containment, so the symlink only widens
-# what that allowlist branch explicitly permits. The source tree ships no
-# dashboard/runs, so this is a plain symlink; `-nT` keeps a re-run from nesting a
-# link inside a pre-existing one.
+# what that allowlist branch explicitly permits.
 ln -sfnT "${RESULTS_DIR}"                       /dashboard/runs
 # `ln -snT` refuses to replace an existing directory (and set -e would stop
 # the container), so if the image was built with a preview
@@ -171,12 +157,12 @@ RALLY_ENV_VARS=(
     OS_IDENTITY_API_VERSION OS_REGION_NAME
     OS_CACERT OS_CERT OS_KEY OS_INSECURE
     OS_AUTH_TYPE OS_ENDPOINT_TYPE OS_INTERFACE
-    RALLY_SCHEDULE_INTERVAL RALLY_RESULTS_RETENTION_DAYS RALLY_SERVICES
-    RALLY_NOVA_FLAVOR RALLY_NOVA_IMAGE RALLY_NEUTRON_NETWORK_CIDR RALLY_DEBUG
+    RALLY_RESULTS_RETENTION_DAYS RALLY_SERVICES
+    RALLY_NOVA_FLAVOR RALLY_NOVA_IMAGE RALLY_DEBUG
     RGW_ADMIN_URL RGW_ACCESS_KEY RGW_SECRET_KEY RGW_REGION RGW_PURGE_TIMEOUT
     RALLY_RUN_LOCK_FILE
     RALLY_CONFIG_DIR
-    RESULTS_DIR EXPORTER_PORT DASHBOARD_PORT HEALTH_CHECK_INTERVAL
+    RESULTS_DIR HEALTH_CHECK_INTERVAL
     HEALTH_LATENCY_WARN_MS HEALTH_CHECK_TIMEOUT
     UPTIME_WINDOW_DAYS PROVENANCE_RETENTION_DAYS
     NOTIFY_WEBHOOK_URL NOTIFY_FORMAT NOTIFY_DASHBOARD_URL
@@ -194,13 +180,12 @@ chmod 0640 /rally/rally_env
 # cron.d format: <schedule> <user> <command>
 # The command sources /rally/rally_env (written by entrypoint, mode 0640) to
 # inject OpenStack credentials; set -a / set +a export all sourced variables.
-# mirror_job_logs.sh appends to the retained file log and forwards the same
-# stream to PID 1 stdout so docker logs shows scheduled job output as well.
+# Job output goes to the file logs, which the tail below forwards to docker logs.
 cat > /etc/cron.d/rally-tests <<EOF_CRON
 SHELL=/bin/bash
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-${CRON_SCHEDULE} rally set -a; . /rally/rally_env; set +a; /scripts/mirror_job_logs.sh /rally/logs/rally-tests.log /scripts/run_tests.sh
-${HEALTH_CRON} rally set -a; . /rally/rally_env; set +a; /scripts/mirror_job_logs.sh /rally/logs/health-check.log /scripts/health_check.sh
+${CRON_SCHEDULE} rally set -a; . /rally/rally_env; set +a; /scripts/run_tests.sh >>/rally/logs/rally-tests.log 2>&1
+${HEALTH_CRON} rally set -a; . /rally/rally_env; set +a; /scripts/health_check.sh >>/rally/logs/health-check.log 2>&1
 0 0 * * * root logrotate /etc/logrotate.d/rally-monitor > /dev/null 2>&1
 EOF_CRON
 chmod 0644 /etc/cron.d/rally-tests
@@ -234,10 +219,9 @@ _first_ts=$(su -s /bin/bash rally -c \
 unset _safe_results_dir
 if [[ "${_first_ts}" == "waiting_for_first_run" ]]; then
     log "Running initial test suite..."
-    su -s /bin/bash rally -c "/scripts/mirror_job_logs.sh /rally/logs/rally-tests.log /scripts/run_tests.sh" &
+    su -s /bin/bash rally -c "/scripts/run_tests.sh >>/rally/logs/rally-tests.log 2>&1" &
     log "Initial test started in background"
 fi
-unset _first_ts
 
 # --------------------------------------------------------------------------
 # Keep container alive, monitor child processes

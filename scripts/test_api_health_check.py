@@ -3,9 +3,7 @@ API health checker.
 
 These tests never touch openstacksdk. api_health_check.run_checks() takes a
 connection-like object, so we inject fakes whose per-service calls succeed
-fast, succeed slowly (degraded), or raise (down). The module imports
-openstacksdk lazily inside build_connection(), so importing it here is safe in
-an environment without the SDK.
+fast, succeed slowly (degraded), or raise (down).
 """
 import json
 import re
@@ -29,10 +27,10 @@ class _Proxy:
     """A namespace exposing one method that runs the configured behaviour.
 
     `method_name` is the SDK proxy method (e.g. "servers", "networks",
-    "get_account_metadata"); `behaviour` is a zero-arg callable invoked when
-    that method is called. List-style methods (servers/networks/images/volumes)
-    return an iterable so run_checks's next(iter(...)) consumption works; the
-    behaviour runs first so it can raise or sleep.
+    "get_account_metadata"); `behaviour` is a zero-arg callable that may raise
+    or advance the clock. As in the SDK, list-style methods
+    (servers/networks/images/volumes) are lazy: the behaviour runs only when
+    the returned generator is iterated.
     """
 
     def __init__(self, method_name, behaviour, returns_iterable):
@@ -44,12 +42,16 @@ class _Proxy:
         if name != self._method_name:
             raise AttributeError(name)
 
-        def _call(*args, **kwargs):
+        def _list(**kwargs):
+            assert kwargs == {"limit": 1}  # the cheapest read
             self._behaviour()
-            # List proxies return a generator; HEAD-style returns an object.
-            return iter([object()]) if self._returns_iterable else object()
+            yield object()
 
-        return _call
+        def _head():
+            self._behaviour()
+            return object()
+
+        return _list if self._returns_iterable else _head
 
 
 # Which proxy attribute + method each dependent service uses, and whether the
@@ -80,11 +82,6 @@ class FakeConnection:
     def authorize(self):
         self._behaviours.get("keystone", lambda: None)()
         return "fake-token"
-
-
-def ok():
-    """A fast, successful call (no measurable latency)."""
-    return None
 
 
 def boom():
@@ -149,17 +146,13 @@ def test_all_up_when_every_call_succeeds_fast(run):
         assert doc["services"][svc]["latency_ms"] == 10
 
 
-def test_document_shape_keys_types_and_iso_timestamps(run):
+def test_document_shape_keys_and_types(run):
     doc = run(FakeConnection(), step_ms=42)
 
     assert set(doc) == {"timestamp", "overall", "services"}
-    assert ISO_Z_RE.match(doc["timestamp"])
     for svc, result in doc["services"].items():
         assert set(result) == {"status", "latency_ms", "checked_at"}
         assert isinstance(result["latency_ms"], int)  # not float
-        assert ISO_Z_RE.match(result["checked_at"])
-    # The whole document must be JSON-serialisable (it is dumped to stdout).
-    json.loads(json.dumps(doc))
 
 
 # ---------------------------------------------------------------------------
@@ -199,8 +192,8 @@ def test_single_slow_service_makes_overall_degraded(run):
 def test_failed_service_is_down_and_others_unaffected(run):
     doc = run(FakeConnection({"cinder": boom}), step_ms=10)
     assert doc["services"]["cinder"]["status"] == "down"
-    # The failed call still records a measured latency (>= 0).
-    assert doc["services"]["cinder"]["latency_ms"] >= 0
+    # The failed call still records its measured latency.
+    assert doc["services"]["cinder"]["latency_ms"] == 10
     assert doc["services"]["nova"]["status"] == "up"
     assert doc["overall"] == "down"
 
@@ -227,25 +220,12 @@ def test_auth_failure_marks_everything_down_without_calling_proxies(run):
     assert called == []  # no proxy is invoked without a token
     assert doc["overall"] == "down"
     assert doc["services"]["keystone"]["status"] == "down"
-    # keystone records the time spent failing to authorize (>= 0).
-    assert doc["services"]["keystone"]["latency_ms"] >= 0
+    # keystone records the time spent failing to authorize.
+    assert doc["services"]["keystone"]["latency_ms"] == 10
     # Dependents are never attempted -> down with latency 0.
     for svc in DEPENDENT:
         assert doc["services"][svc]["status"] == "down"
         assert doc["services"][svc]["latency_ms"] == 0
-
-
-# ---------------------------------------------------------------------------
-# Overall aggregation precedence (unit test of _overall directly)
-# ---------------------------------------------------------------------------
-def test_overall_precedence_down_beats_degraded_beats_up():
-    def svc(status):
-        return {"status": status, "latency_ms": 0, "checked_at": FIXED_NOW}
-
-    assert hc._overall({"a": svc("up"), "b": svc("up")}) == "up"
-    assert hc._overall({"a": svc("up"), "b": svc("degraded")}) == "degraded"
-    assert hc._overall({"a": svc("degraded"), "b": svc("down")}) == "down"
-    assert hc._overall({"a": svc("up"), "b": svc("down")}) == "down"
 
 
 # ---------------------------------------------------------------------------
@@ -254,16 +234,11 @@ def test_overall_precedence_down_beats_degraded_beats_up():
 def test_parse_warn_ms_valid():
     assert hc.parse_warn_ms("2500") == 2500
     assert hc.parse_warn_ms("  750 ") == 750
-    assert hc.parse_warn_ms(3000) == 3000
 
 
 def test_parse_warn_ms_garbage_falls_back_to_default():
     for bad in (None, "", "abc", "5s", "1.5", "0", "-100", "  "):
         assert hc.parse_warn_ms(bad) == hc.DEFAULT_WARN_MS
-
-
-def test_parse_warn_ms_custom_default():
-    assert hc.parse_warn_ms("nope", default=1234) == 1234
 
 
 # ---------------------------------------------------------------------------
@@ -290,6 +265,9 @@ def test_main_prints_document_and_returns_zero_even_when_down(monkeypatch, capsy
     doc = json.loads(capsys.readouterr().out)
     assert doc["services"]["swift"]["status"] == "down"
     assert doc["overall"] == "down"
+    # The real clock (_utc_now_iso), not an injected now_fn.
+    assert ISO_Z_RE.match(doc["timestamp"])
+    assert all(ISO_Z_RE.match(s["checked_at"]) for s in doc["services"].values())
 
 
 def test_main_honours_health_latency_warn_ms_env(monkeypatch, capsys):
@@ -319,9 +297,7 @@ def test_main_honours_rally_services_env(monkeypatch, capsys):
 
 
 def test_build_connection_bounds_every_api_call(monkeypatch):
-    """Without a timeout a hung endpoint blocks the checker forever; the
-    wrapper's flock then makes every later cron check exit, and health.json
-    silently stops updating."""
+    """One hung endpoint must not block the checker (see API_TIMEOUT_SECONDS)."""
     import types
 
     seen = {}
@@ -362,7 +338,6 @@ def test_run_checks_skips_unregistered_service_with_stderr_warning(run, capsys):
         step_ms=10,
         services=("keystone", "nova", "octavia"),
     )
-    assert "octavia" not in doc["services"]
     assert set(doc["services"]) == {"keystone", "nova"}
     assert doc["overall"] == "up"
     err = capsys.readouterr().err

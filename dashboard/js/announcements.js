@@ -2,9 +2,10 @@
  * Operator announcement banner (announcement-state.json, written by
  * scripts/announce.sh).
  */
+import { appendText } from "./dom.js";
 import { formatTimestamp, plural } from "./format.js";
 
-export const TYPE_LABELS = {
+const TYPE_LABELS = {
   incident: "INCIDENT",
   maintenance: "MAINTENANCE",
   scheduled: "SCHEDULED",
@@ -13,13 +14,7 @@ export const TYPE_LABELS = {
 // Active = currently displayable. effective_from in the future or expires_at
 // in the past hides the record on the client even if the CLI has not yet
 // pruned it. Incidents have neither bound and stay active until cleared.
-// KEEP IN SYNC with announcement_metrics.py::is_announcement_active — both encode
-// the same active-ness semantics (the repo uses this convention for
-// ALL_GREEN_PREDICATE across announce.sh/run_tests.sh):
-//   - unknown type                      -> not active
-//   - effective_from parseable & future -> not active
-//   - expires_at parseable & <= now     -> not active
-//   - records missing both bounds       -> active until cleared
+// KEEP IN SYNC with announcement_metrics.py::is_announcement_active.
 // Unparseable bounds are ignored (Number.isFinite guard), matching Python.
 export function isAnnouncementActive(rec, nowMs) {
   // Own keys only: "toString" or "constructor" must not pass as a type.
@@ -49,14 +44,8 @@ function buildSummaryText(primaryUpdateCount, otherCount) {
 function appendUpdateRow(parent, update) {
   const row = document.createElement("div");
   row.className = "update-row";
-  const ts = document.createElement("span");
-  ts.className = "update-ts";
-  ts.textContent = formatTimestamp(update.ts);
-  const body = document.createElement("span");
-  body.className = "update-body";
-  body.textContent = update.body;
-  row.appendChild(ts);
-  row.appendChild(body);
+  appendText(row, "span", "update-ts", formatTimestamp(update.ts));
+  appendText(row, "span", "update-body", update.body);
   parent.appendChild(row);
 }
 
@@ -66,15 +55,8 @@ function appendAnnouncementSection(parent, rec, isSecondary) {
     ? "announcement-section is-secondary"
     : "announcement-section";
 
-  const label = document.createElement("span");
-  label.className = "type-label";
-  label.textContent = `[${TYPE_LABELS[rec.type]}]`;
-  section.appendChild(label);
-
-  const bodyLine = document.createElement("div");
-  bodyLine.className = "announcement-body";
-  bodyLine.textContent = rec.body;
-  section.appendChild(bodyLine);
+  appendText(section, "span", "type-label", `[${TYPE_LABELS[rec.type]}]`);
+  appendText(section, "div", "announcement-body", rec.body);
 
   if (rec.updates && rec.updates.length > 0) {
     const updatesContainer = document.createElement("div");
@@ -87,7 +69,6 @@ function appendAnnouncementSection(parent, rec, isSecondary) {
 
 export function renderAnnouncements(state) {
   const container = document.getElementById("announcementBanner");
-  if (!container) return;
 
   // Defensive: a state file with a non-array `announcements` (operator hand-
   // edit, schema drift, etc.) must not crash refresh() and take the timeline
@@ -101,7 +82,6 @@ export function renderAnnouncements(state) {
   if (active.length === 0) {
     container.hidden = true;
     container.replaceChildren();
-    container.dataset.primaryId = "";
     return;
   }
 
@@ -115,53 +95,37 @@ export function renderAnnouncements(state) {
 
   const primary = active[0];
   const others = active.slice(1);
-  const latestUpdate = (primary.updates && primary.updates.length > 0)
-    ? primary.updates[primary.updates.length - 1]
-    : null;
-  const primaryBodyText = latestUpdate ? latestUpdate.body : primary.body;
-  const primaryUpdateCount = (primary.updates && primary.updates.length) || 0;
+  const updates = primary.updates || [];
+  const primaryBodyText = (updates[updates.length - 1] || primary).body;
 
   // Preserve user-expanded state across the 5-minute refresh as long as the
   // primary announcement is the same record.
-  const previousPrimaryId = container.dataset.primaryId || "";
-  const previousDetailsOpen = container.querySelector("details")?.open ?? false;
-  const shouldKeepOpen = previousPrimaryId === primary.id && previousDetailsOpen;
+  const shouldKeepOpen = container.dataset.primaryId === primary.id
+    && container.querySelector("details")?.open;
 
   container.replaceChildren();
   container.className = `announcement-banner type-${primary.type}`;
   container.hidden = false;
   container.dataset.primaryId = primary.id;
 
-  // Visible primary line: type label + body/latest update.
   const primaryLine = document.createElement("div");
   primaryLine.className = "announcement-primary";
-
-  const typeLabel = document.createElement("span");
-  typeLabel.className = "type-label";
-  typeLabel.textContent = `[${TYPE_LABELS[primary.type]}]`;
-  primaryLine.appendChild(typeLabel);
-
-  const bodyText = document.createElement("span");
-  bodyText.className = "announcement-body";
-  bodyText.textContent = primaryBodyText;
-  primaryLine.appendChild(bodyText);
+  appendText(primaryLine, "span", "type-label", `[${TYPE_LABELS[primary.type]}]`);
+  appendText(primaryLine, "span", "announcement-body", primaryBodyText);
   container.appendChild(primaryLine);
 
-  // If there's nothing to expand, stop here.
-  const hasUpdatesToShow = primaryUpdateCount > 0;
-  const hasOthers = others.length > 0;
-  if (!hasUpdatesToShow && !hasOthers) return;
+  if (!updates.length && !others.length) return;
 
   const details = document.createElement("details");
   if (shouldKeepOpen) details.open = true;
   const summary = document.createElement("summary");
-  summary.textContent = buildSummaryText(primaryUpdateCount, others.length);
+  summary.textContent = buildSummaryText(updates.length, others.length);
   details.appendChild(summary);
 
   const detailsBody = document.createElement("div");
   detailsBody.className = "announcement-details-body";
 
-  if (hasUpdatesToShow) {
+  if (updates.length) {
     appendAnnouncementSection(detailsBody, primary, false);
   }
   others.forEach((rec) => appendAnnouncementSection(detailsBody, rec, true));

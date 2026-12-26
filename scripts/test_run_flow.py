@@ -3,42 +3,19 @@ service task (run_service_tests), the early-abort path (abort_run), and the
 history.json publish (publish_dashboard_files).
 
 Like test_run_summary.py, these source run_tests.sh in a bash -c harness (its
-main guard makes sourcing side-effect-free). External commands (`rally`,
-`openstack`) are PATH shims written into tmp_path.
+main guard makes sourcing side-effect-free). External commands (`rally`) are
+PATH shims written into tmp_path.
 """
 from __future__ import annotations
 
 import json
 import os
 import shutil
-import subprocess
 from pathlib import Path
 
-from shell_testlib import BASE_PATH, BASH, write_shim
+from shell_testlib import RUN_TESTS, TIMESTAMP, fake_rally, run_harness, write_shim
 
-SCRIPT = Path(__file__).resolve().parent / "run_tests.sh"
-TIMESTAMP = "20260612T120000Z"
 UUID = "0f1e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5b"
-
-
-def run_harness(tmp_path: Path, command: str, extra_env: dict | None = None,
-                bin_dir: Path | None = None) -> subprocess.CompletedProcess:
-    run_dir = tmp_path / TIMESTAMP
-    run_dir.mkdir(parents=True, exist_ok=True)
-    (run_dir / "run.log").touch()
-    # RUN_DIR/SUMMARY_FILE/RUN_LOG derive from a fresh TIMESTAMP at source
-    # time, so pin them after sourcing (same as test_run_summary.py).
-    overrides = (
-        f'RUN_DIR="{run_dir}"; TIMESTAMP="{TIMESTAMP}"; '
-        f'SUMMARY_FILE="{tmp_path / "latest_summary.json"}"; '
-        f'RUN_LOG="{run_dir / "run.log"}"; '
-    )
-    path = f"{bin_dir}:{BASE_PATH}" if bin_dir else BASE_PATH
-    env = {"PATH": path, "RESULTS_DIR": str(tmp_path), **(extra_env or {})}
-    return subprocess.run(
-        [BASH, "-c", f'source "{SCRIPT}" && {overrides} {command}'],
-        env=env, capture_output=True, text=True, errors="replace", check=False,
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -46,31 +23,11 @@ def run_harness(tmp_path: Path, command: str, extra_env: dict | None = None,
 # ---------------------------------------------------------------------------
 
 def service_env(tmp_path: Path, start_output: str) -> tuple[Path, dict]:
-    """Shim rally/openstack so `rally task start` prints start_output."""
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    calls = tmp_path / "rally_calls.log"
-    write_shim(bin_dir, "rally", f"""
-echo "$*" >> "{calls}"
-case "$1 $2" in
-  "task start") printf '%s\\n' {json.dumps(start_output)}; exit 1 ;;
-  "task list") exit 0 ;;
-  "task results") echo '[]' ;;
-  "task status") echo "Task $3: finished" ;;
-esac
-""")
-    write_shim(bin_dir, "openstack", "echo '[]'\n")
-    config = tmp_path / "config"
-    (config / "scenarios").mkdir(parents=True)
-    (config / "scenarios" / "nova.yaml").write_text("---\n")
-    return bin_dir, {"RALLY_CONFIG_DIR": str(config)}
+    """Shim rally so `rally task start` prints start_output."""
+    return fake_rally(tmp_path, f"printf '%s\\n' {json.dumps(start_output)}; exit 1")
 
 
-# The provenance tracker polls every 5s while the task runs; shorten that.
-SERVICE_CMD = (
-    'sleep() { command sleep 0.1; }; '
-    'run_service_tests nova "$RUN_DIR/task_args.json"'
-)
+SERVICE_CMD = 'run_service_tests nova "$RUN_DIR/task_args.json"'
 
 
 def test_no_task_uuid_writes_start_failed_marker(tmp_path: Path) -> None:
@@ -122,7 +79,7 @@ def test_abort_run_publishes_failure_and_exits_nonzero(tmp_path: Path) -> None:
     assert [r["status"] for r in json.loads(ledger_raw)["runs"]] == ["failed"]
     assert ledger_raw.count("\n") == 1  # compact (jq -c)
     results = json.loads((tmp_path / "results.json").read_text())
-    assert results["summary"]["error"] == "task_args_write_failed"
+    assert results["summary"] == summary
 
 
 # ---------------------------------------------------------------------------
@@ -147,8 +104,7 @@ def test_history_stays_one_document_when_xargs_splits(tmp_path: Path) -> None:
         )
     (tmp_path / "latest_summary.json").write_text(json.dumps({"timestamp": stamps[-1]}))
 
-    result = run_harness(tmp_path, "publish_dashboard_files",
-                         {"UPTIME_WINDOW_DAYS": "30"}, bin_dir)
+    result = run_harness(tmp_path, "publish_dashboard_files", bin_dir=bin_dir)
     assert result.returncode == 0, result.stderr
     raw = (tmp_path / "history.json").read_text()
     assert raw.count("\n") == 1  # compact (jq -c): the dashboard re-fetches it
@@ -159,7 +115,7 @@ def test_history_stays_one_document_when_xargs_splits(tmp_path: Path) -> None:
 
 def test_history_empty_when_no_runs(tmp_path: Path) -> None:
     (tmp_path / "latest_summary.json").write_text(json.dumps({"timestamp": TIMESTAMP}))
-    result = run_harness(tmp_path, "publish_dashboard_files", {"UPTIME_WINDOW_DAYS": "30"})
+    result = run_harness(tmp_path, "publish_dashboard_files")
     assert result.returncode == 0, result.stderr
     assert json.loads((tmp_path / "history.json").read_text()) == {"runs": []}
 
@@ -177,9 +133,12 @@ def test_log_tail_is_utf8_safe_and_bounded(tmp_path: Path) -> None:
     result = run_harness(tmp_path, f'log_tail "{log}"')
     assert result.returncode == 0, result.stderr
     text = result.stdout.rstrip("\n")
-    assert len(text) <= 500
     assert "\n" not in text
     assert text.endswith("bad � byte")
+
+    log.write_text("é" * 600 + "\n", encoding="utf-8")
+    result = run_harness(tmp_path, f'log_tail "{log}"')
+    assert result.stdout.rstrip("\n") == "é" * 500
 
 
 def test_log_tail_of_missing_file_is_empty(tmp_path: Path) -> None:
@@ -208,7 +167,6 @@ def test_finish_run_publishes_even_when_pruning_fails(tmp_path: Path) -> None:
     result = run_harness(
         tmp_path,
         'prune_old_results() { return 1; }; RUN_START_EPOCH=$(date +%s); finish_run',
-        {"UPTIME_WINDOW_DAYS": "30"},
     )
     assert result.returncode == 0, result.stderr
     assert "pruning failed" in result.stdout
@@ -237,10 +195,12 @@ def test_abort_run_updates_latest_summary_when_run_dir_unwritable(tmp_path: Path
     assert results["summary"]["error"] == "task_args_write_failed"
 
 
-def test_abort_run_never_copies_previous_summary_into_run_dir(tmp_path: Path) -> None:
-    """If latest_summary.json cannot be replaced, the per-run summary must
-    still be the abort payload -- copying latest_summary.json would duplicate
-    the previous run in history.json and hide the setup failure."""
+def test_abort_run_ignores_a_previous_summary_it_cannot_replace(tmp_path: Path) -> None:
+    """If latest_summary.json cannot be replaced it still holds a green
+    previous run. The per-run summary must still be the abort payload --
+    copying latest_summary.json would duplicate the previous run in
+    history.json and hide the setup failure -- and the uptime ledger (and
+    notify.sh) must get "failed", not the previous run's "passed"."""
     (tmp_path / "latest_summary.json").write_text(
         json.dumps({"timestamp": "20260611T000000Z", "services": {"nova": {"status": "passed"}}})
     )
@@ -256,22 +216,6 @@ def test_abort_run_never_copies_previous_summary_into_run_dir(tmp_path: Path) ->
     assert run_summary["timestamp"] == TIMESTAMP
     assert run_summary["error"] == "deployment_setup_failed"
     assert run_summary["error_detail"] == "401 Unauthorized"
-
-
-def test_abort_run_records_failed_even_if_latest_summary_is_stale(tmp_path: Path) -> None:
-    """The abort path is a failed run by definition. If latest_summary.json
-    could not be replaced it still holds a green previous run, which must not
-    be classified into the uptime ledger (or notify.sh) as "passed"."""
-    (tmp_path / "latest_summary.json").write_text(
-        json.dumps({"timestamp": "20260611T000000Z", "services": {"nova": {"status": "passed"}}})
-    )
-    (tmp_path / "latest_summary.json.tmp").mkdir()  # makes the replacement fail
-    result = run_harness(
-        tmp_path,
-        'abort_run deployment_setup_failed "401"; ',
-        {"UPTIME_WINDOW_DAYS": "36500"},
-    )
-    assert result.returncode == 1, result.stderr
     ledger = json.loads((tmp_path / "smoke_history.json").read_text())
     assert [r["status"] for r in ledger["runs"]] == ["failed"]
     assert "status=failed" in result.stdout
@@ -309,13 +253,14 @@ def test_provenance_ledger_pruned_on_its_own_window(tmp_path: Path) -> None:
 def test_cleanup_metrics_seed_is_shared_with_boot_init(tmp_path: Path) -> None:
     """One seed (os_helpers.sh::seed_cleanup_metrics) for run_lib.sh and the
     boot-time init_state.sh; it must read as a healthy, not-yet-scanned state."""
-    result = run_harness(tmp_path, "ensure_cleanup_metrics_file")
+    (tmp_path / "latest_summary.json").write_text(json.dumps({"timestamp": TIMESTAMP}))
+    result = run_harness(tmp_path, "publish_dashboard_files")
     assert result.returncode == 0, result.stderr
     seed = json.loads((tmp_path / "cleanup_metrics.json").read_text())
     assert seed["timestamp"] == "waiting_for_first_run"
     assert seed["openstack_scan_status"] == "ok"
     assert seed["rgw_scan_status"] == "skipped"
-    init_state = (SCRIPT.parent / "init_state.sh").read_text()
+    init_state = (RUN_TESTS.parent / "init_state.sh").read_text()
     assert "seed_cleanup_metrics" in init_state
     assert '"rgw_orphaned_objects"' not in init_state
 
@@ -336,8 +281,7 @@ def test_prune_failure_is_logged_not_swallowed(tmp_path: Path) -> None:
     try:
         result = run_harness(
             tmp_path,
-            'date() { if [[ "$*" == *"days ago"* ]]; then echo 2000-01-01T00:00:00Z; '
-            'else command date "$@"; fi; }; prune_old_results',
+            "prune_old_results",
             {"RALLY_RESULTS_RETENTION_DAYS": "1"},
         )
     finally:

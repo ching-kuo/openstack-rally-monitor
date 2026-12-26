@@ -138,14 +138,18 @@ footer {
     gap: 1.5rem;
 }
 
-.health-badge {
+.health-badge,
+.run-state-chip {
     display: flex;
     align-items: center;
     gap: 0.5rem;
-    padding: 0.4rem 1rem;
     border-radius: 100px;
     background: var(--surface-glass);
     border: 1px solid var(--border-glass);
+}
+
+.health-badge {
+    padding: 0.4rem 1rem;
     font-size: 0.8rem;
     font-weight: 600;
     transition: var(--transition);
@@ -168,10 +172,14 @@ footer {
     background: rgba(245, 158, 11, 0.08);
 }
 
-.health-dot {
+.health-dot,
+.run-state-dot {
     width: 8px;
     height: 8px;
     border-radius: 50%;
+}
+
+.health-dot {
     background: var(--color-text-muted);
     transition: var(--transition);
 }
@@ -207,27 +215,18 @@ footer {
 }
 
 /* "Test run in progress" chip. Shown next to the health badge only while a
-   Rally run is running; reuses the badge pill shape and the brand-secondary
-   token, with a gently pulsing dot to read as live activity (mirrors the
-   .live-dot treatment on the service cards). */
+   Rally run is running; shares the badge pill shape (above) and uses the
+   brand-secondary token, with a gently pulsing dot to read as live activity
+   (mirrors the .live-dot treatment on the service cards). */
 .run-state-chip {
-    display: flex;
-    align-items: center;
-    gap: 0.5rem;
     padding: 0.4rem 0.9rem;
-    border-radius: 100px;
     font-size: 0.75rem;
     font-weight: 600;
     color: var(--color-brand-secondary);
-    background: var(--surface-glass);
-    border: 1px solid var(--border-glass);
     white-space: nowrap;
 }
 
 .run-state-dot {
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
     flex-shrink: 0;
     background: var(--color-brand-secondary);
     box-shadow: 0 0 8px var(--color-brand-secondary);
@@ -239,7 +238,8 @@ footer {
     color: var(--color-text-muted);
 }
 
-/* Older than twice the expected interval (js/header.js renderFreshness). */
+/* Overdue (js/status.js runOverdue / healthStale) or never loaded
+   (js/header.js showLoadError). */
 .last-run.stale {
     color: var(--color-warning);
 }
@@ -282,10 +282,7 @@ section {
 }
 
 /* Heading + data-driven covered-span subhead, grouped so the section header's
-   space-between keeps the title block on the left and the badges on the right.
-   The span text (e.g. "Last 6 days · 36 runs") is filled by js/timeline.js and js/health.js from the
-   first/last run timestamps because the dashboard does not know
-   RALLY_RESULTS_RETENTION_DAYS and must not hardcode "7-Day". */
+   space-between keeps the title block on the left and the badges on the right. */
 .section-heading {
     display: flex;
     align-items: baseline;
@@ -336,7 +333,7 @@ section {
     gap: 0.5rem;
 }
 
-/* --- 7-Day Timeline --- */
+/* --- Run Status Timeline --- */
 .timeline-container {
     display: flex;
     gap: 3px;
@@ -359,7 +356,8 @@ section {
     font-size: 0.85rem;
 }
 
-.timeline-cell {
+.timeline-cell,
+.htl-cell {
     flex: 1 1 0;
     min-width: 2px;
     height: 36px;
@@ -370,7 +368,9 @@ section {
 }
 
 .timeline-cell:hover,
-.timeline-cell:focus-visible {
+.timeline-cell:focus-visible,
+.htl-cell:hover,
+.htl-cell:focus-visible {
     transform: scaleY(1.3);
     z-index: 2;
 }
@@ -385,12 +385,9 @@ section {
     box-shadow: 0 0 6px rgba(239, 68, 68, 0.3);
 }
 
-/* Non-color signal for failure (WCAG 1.4.1), extending the announcement
-   banner's "[TYPE] label so color is not the sole signal" principle to the
-   timeline. A small ✕ centered in the cell; the run timeline's cells are wide
-   enough (min 2px, flex-grown) to carry a glyph. The health-timeline cells
-   (.htl-cell) are physically too narrow (~2px) for a glyph and are
-   deliberately left without one. The glyph never overflows narrow cells. */
+/* Non-color signal for failure (WCAG 1.4.1), clipped when many runs make the
+   cells narrow. Health cells (.htl-cell) get none: their row holds far more
+   checks, so a glyph would not fit. */
 .timeline-cell.failed::after {
     content: '\2715';
     /* ✕ MULTIPLICATION X */
@@ -464,7 +461,9 @@ section {
 }
 
 .timeline-cell:hover .timeline-tooltip,
-.timeline-cell:focus-visible .timeline-tooltip {
+.timeline-cell:focus-visible .timeline-tooltip,
+.htl-cell:hover .timeline-tooltip,
+.htl-cell:focus .timeline-tooltip {
     opacity: 1;
     transform: translateX(var(--tip-x)) scaleY(calc(1 / 1.3));
 }
@@ -511,32 +510,16 @@ section {
     background: var(--color-pending);
 }
 
-/* --- Health Check Timeline cells --- */
+/* --- Health Check Timeline cells (base, hover and tooltip rules are shared with
+   .timeline-cell above) --- */
 .htl-container {
     gap: 2px;
 }
 
 .htl-cell {
-    flex: 1 1 0;
-    min-width: 2px;
     height: 28px;
     border-radius: 3px;
     cursor: default;
-    transition: var(--transition);
-    position: relative;
-}
-
-.htl-cell:hover,
-.htl-cell:focus-visible {
-    transform: scaleY(1.3);
-    z-index: 2;
-}
-
-.htl-cell:hover .timeline-tooltip,
-.htl-cell:focus .timeline-tooltip,
-.htl-cell:focus-within .timeline-tooltip {
-    opacity: 1;
-    transform: translateX(var(--tip-x)) scaleY(calc(1 / 1.3));
 }
 
 .htl-cell.up {

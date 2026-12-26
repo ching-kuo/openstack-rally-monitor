@@ -1,18 +1,11 @@
 """Shared fixtures for the dashboard/serve.py test suites."""
-import sys
 import threading
 from http.server import HTTPServer
-from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).parent))
 import serve
 
-
-# ---------------------------------------------------------------------------
-# Fixtures
-# ---------------------------------------------------------------------------
 
 @pytest.fixture
 def dirs(tmp_path):

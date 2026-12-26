@@ -1,32 +1,28 @@
 """Exporter gauges for a run that aborts before any test (rally_exporter.py)."""
 import json
 
+import pytest
+
 import rally_exporter as exporter
-from exporter_testlib import make_summary, metrics_output
+from exporter_testlib import make_summary, metrics_output, scrape
+
+FAILURE_SUMMARY = {
+    "timestamp": "20240101T160000Z",
+    "error": "deployment_setup_failed",
+    "error_detail": "401 Unauthorized",
+    "services": {},
+}
 
 
 class TestRunSetupFailure:
     """A run that aborts before any test ({services: {}, error}) is a real,
     failed run -- not "no data"."""
 
-    @staticmethod
-    def failure_summary(timestamp="20240101T160000Z"):
-        return {
-            "timestamp": timestamp,
-            "error": "deployment_setup_failed",
-            "error_detail": "401 Unauthorized",
-            "services": {},
-        }
-
     def test_failure_summary_is_valid_but_failed(self, results_dir):
-        path = results_dir / "latest_summary.json"
-        path.write_text(json.dumps(make_summary(timestamp="20240101T120000Z")))
-        exporter.update_metrics()
+        scrape(results_dir, summary=make_summary(timestamp="20240101T120000Z"))
         assert 'rally_service_status{service="nova"} 1.0' in metrics_output()
 
-        path.write_text(json.dumps(self.failure_summary()))
-        exporter._summary_mtime = -1.0  # force cache miss
-        exporter.update_metrics()
+        scrape(results_dir, summary=FAILURE_SUMMARY)
         output = metrics_output()
         assert "rally_data_valid 1.0" in output
         assert "rally_overall_success 0.0" in output
@@ -37,36 +33,25 @@ class TestRunSetupFailure:
         # The failed run is the newest run: staleness alerts must not fire.
         assert "rally_last_run_timestamp 1.7041248e+09" in output
 
-    def test_failure_summary_resets_duration_and_end_time(self, results_dir):
-        """An aborted run has no duration: the previous run's must not linger,
-        and its end time is its start (RallyStaleResults measures from here)."""
+    @pytest.mark.parametrize(
+        "summary",
+        [
+            pytest.param(FAILURE_SUMMARY, id="aborted-in-setup"),
+            # Killed after build_summary: services, but no run_duration_seconds.
+            pytest.param({"timestamp": "20240101T160000Z", "services": make_summary()["services"]},
+                         id="killed-before-duration"),
+        ],
+    )
+    def test_run_without_duration_resets_duration_and_end_time(self, results_dir, summary):
+        """The previous run's duration must not linger: the end time of a run
+        without one is its start, and RallyStaleResults adds the duration to a
+        threshold measured from there."""
         sample = exporter.registry.get_sample_value
-        path = results_dir / "latest_summary.json"
-        path.write_text(json.dumps(make_summary(timestamp="20240101T120000Z", run_duration=600)))
-        exporter.update_metrics()
+        scrape(results_dir, summary=make_summary(timestamp="20240101T120000Z", run_duration=600))
         assert sample("rally_run_duration_seconds") == 600
         assert sample("rally_last_run_end_timestamp") == 1704110400 + 600
 
-        path.write_text(json.dumps(self.failure_summary()))  # 20240101T160000Z
-        exporter._summary_mtime = -1.0
-        exporter.update_metrics()
-        assert sample("rally_run_duration_seconds") == 0
-        assert sample("rally_last_run_end_timestamp") == 1704124800
-
-    def test_missing_duration_resets_duration_with_end_time(self, results_dir):
-        """A run killed after build_summary has no run_duration_seconds. Its
-        end time is its start, so the duration that RallyStaleResults adds to
-        the threshold must be 0 too, not the previous run's."""
-        sample = exporter.registry.get_sample_value
-        path = results_dir / "latest_summary.json"
-        path.write_text(json.dumps(make_summary(timestamp="20240101T120000Z", run_duration=600)))
-        exporter.update_metrics()
-
-        killed = make_summary(timestamp="20240101T160000Z")
-        del killed["run_duration_seconds"]
-        path.write_text(json.dumps(killed))
-        exporter._summary_mtime = -1.0
-        exporter.update_metrics()
+        scrape(results_dir, summary=summary)
         assert sample("rally_run_duration_seconds") == 0
         assert sample("rally_last_run_end_timestamp") == 1704124800
 
@@ -94,11 +79,12 @@ class TestRunSetupFailure:
         output = metrics_output()
         assert 'rally_service_status{service="nova"} 0.0' in output
         assert "rally_overall_success 0.0" in output
+        assert "rally_data_valid 1.0" in output
 
     def test_recovers_after_transient_invalid_read(self, results_dir):
         """A transiently unreadable summary followed by the same valid summary
-        must restore overall success and the labeled series (it used to stay 0
-        until the next run because the timestamp had already been processed)."""
+        must restore overall success and the labeled series, although that
+        timestamp was already processed."""
         path = results_dir / "latest_summary.json"
         path.write_text(json.dumps(make_summary()))
         exporter.update_metrics()
@@ -106,9 +92,7 @@ class TestRunSetupFailure:
         exporter.update_metrics()
         assert "rally_overall_success 0.0" in metrics_output()
 
-        path.write_text(json.dumps(make_summary()))
-        exporter._summary_mtime = -1.0
-        exporter.update_metrics()
+        scrape(results_dir, summary=make_summary())
         output = metrics_output()
         assert "rally_overall_success 1.0" in output
         assert 'rally_service_status{service="nova"} 1.0' in output

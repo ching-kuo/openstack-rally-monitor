@@ -8,21 +8,12 @@
 # dashboard/serve.py now serves for EVERY response, those CDN scripts are
 # blocked, so any PRE-UPGRADE report renders as broken raw {{...}} placeholders.
 #
-# This one-shot migration walks every run directory under RESULTS_DIR and
-# re-renders <service>.html from the persisted <service>.json (which run_tests.sh
-# has always written alongside the report) using the same render_report.py the
-# live pipeline uses. Properties:
-#   * idempotent   -- a report already in the new format (data-block marker) is
-#                     skipped, so steady-state cost is one grep per report;
-#   * best-effort  -- a malformed/missing JSON yields a valid empty-state report
-#                     (render_report.py exits 0), never a crash;
-#   * self-healing -- entrypoint.sh runs it on every boot, so deploying the new
-#                     image fixes historical reports immediately instead of
-#                     waiting out RALLY_RESULTS_RETENTION_DAYS.
+# entrypoint.sh runs this on every boot: it re-renders each such <service>.html
+# from the persisted <service>.json with render_report.py.
 #
-# Run-directory and service-name shapes mirror serve.py's RUN_REPORT_RE and the
-# RALLY_SERVICES allowlist, so we never descend into branding/ or emit a report
-# the server would refuse to serve.
+# TS_RE and SVC_RE mirror serve.py's RUN_REPORT_RE and the RALLY_SERVICES
+# allowlist, so we never descend into branding/ or emit a report the server
+# would refuse to serve. KEEP IN SYNC, with init_state.sh's run-directory check too.
 set -uo pipefail
 
 RESULTS_DIR="${RESULTS_DIR:-/results}"
@@ -31,10 +22,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/os_helpers.sh"
 reexec_as_rally "$@"
 
-# Compact UTC rally timestamp (YYYYMMDDTHHMMSSZ); matches run_tests.sh TIMESTAMP
-# and serve.py RUN_REPORT_RE. Anchored so branding/ and other dirs are ignored.
 readonly TS_RE='^[0-9]{8}T[0-9]{6}Z$'
-# Lowercase service token; same allowlist as parse_rally_services.
 readonly SVC_RE='^[a-z0-9_-]+$'
 # Marker that identifies an already-migrated, self-contained report.
 readonly NEW_MARKER='id="rally-report-data"'
@@ -49,9 +37,7 @@ for dir in "${RESULTS_DIR}"/*/; do
         svc="$(basename "${json}" .json)"
         [[ "${svc}" =~ ${SVC_RE} ]] || continue
         # run_tests.sh's own bookkeeping files share the directory and the
-        # name pattern but are not Rally results: rendering them wrote junk,
-        # servable reports. Matching on "<svc>.html already exists" instead
-        # would drop the documented render-when-html-is-missing case.
+        # name pattern but are not Rally results.
         # KEEP IN SYNC with the JSON files run_tests.sh writes into RUN_DIR:
         # run_lib.sh::build_summary (summary.json) and run_tests.sh::main
         # (task_args.json).

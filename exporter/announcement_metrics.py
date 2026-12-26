@@ -4,7 +4,7 @@ import time
 
 from prometheus_client import Gauge
 
-from metrics_common import parse_iso8601_ms, registry
+from metrics_common import parse_iso8601, registry
 
 rally_announcement_active = Gauge(
     "rally_announcement_active",
@@ -28,12 +28,10 @@ rally_maintenance_mode = Gauge(
 ANNOUNCEMENT_TYPES = ("incident", "maintenance", "scheduled")
 
 
-def is_announcement_active(rec: dict, now_ms: float) -> bool:
+def is_announcement_active(rec: dict, now: float) -> bool:
     """Return whether an announcement record is currently active.
 
-    KEEP IN SYNC with dashboard/js/announcements.js::isAnnouncementActive — both encode the
-    same active-ness semantics (the repo uses this convention for
-    ALL_GREEN_PREDICATE across announce.sh/run_tests.sh):
+    KEEP IN SYNC with dashboard/js/announcements.js::isAnnouncementActive:
       - unknown type            -> not active
       - effective_from in the future (parseable) -> not active
       - expires_at at/<= now (parseable)         -> not active
@@ -45,30 +43,24 @@ def is_announcement_active(rec: dict, now_ms: float) -> bool:
         return False
     if rec.get("type") not in ANNOUNCEMENT_TYPES:
         return False
-    start_ms = parse_iso8601_ms(rec.get("effective_from"))
-    if start_ms == start_ms and start_ms > now_ms:  # not-NaN and future
+    start = parse_iso8601(rec.get("effective_from"))
+    if start is not None and start > now:
         return False
-    end_ms = parse_iso8601_ms(rec.get("expires_at"))
-    if end_ms == end_ms and end_ms <= now_ms:  # not-NaN and past/now
+    end = parse_iso8601(rec.get("expires_at"))
+    if end is not None and end <= now:
         return False
     return True
 
 
 def apply_announcement_metrics(state: dict) -> None:
-    """Apply maintenance/announcement gauges from announcement-state.json.
-
-    Emits all three type labels every scrape (0 when none) so series never
-    appear or disappear, and sets rally_maintenance_mode to 1 iff any
-    maintenance record is currently active. Label cardinality is enum-only;
-    body/id text never becomes a label.
-    """
+    """Apply maintenance/announcement gauges from announcement-state.json."""
     counts = {t: 0 for t in ANNOUNCEMENT_TYPES}
-    now_ms = time.time() * 1000.0
+    now = time.time()
 
     announcements = state.get("announcements", []) if isinstance(state, dict) else []
     if isinstance(announcements, list):
         for rec in announcements:
-            if is_announcement_active(rec, now_ms):
+            if is_announcement_active(rec, now):
                 counts[rec["type"]] += 1
 
     for atype in ANNOUNCEMENT_TYPES:

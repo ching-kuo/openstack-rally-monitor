@@ -4,6 +4,7 @@ root-owned locks/state that later rally cron runs cannot write. Pure source
 libraries and the root-by-design entrypoint are the only exceptions."""
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -27,8 +28,8 @@ ALLOWLIST = {
 )
 def test_entry_script_reexecs_as_rally(script: str) -> None:
     source = (SCRIPTS / script).read_text()
-    assert 'reexec_as_rally "$@"' in source, (
-        f"{script} must call reexec_as_rally (or be added to ALLOWLIST if it "
+    assert re.search(r'^reexec_as_rally "\$@"$', source, re.M), (
+        f"{script} must call reexec_as_rally at top level (or be added to ALLOWLIST if it "
         "is a pure source library)"
     )
 

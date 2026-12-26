@@ -1,34 +1,23 @@
-"""Contract tests for scripts/run_tests.sh::build_summary.
+"""Contract tests for scripts/run_lib.sh::build_summary.
 
-build_summary is the heart of pass/fail classification: it parses each
-per-service Rally task-results JSON file (${RUN_DIR}/<service>.json) and emits
-${RUN_DIR}/summary.json + ${SUMMARY_FILE} with per-service status, duration,
-total_iterations, failed_iterations, sla_passed, and a scenarios[] detail array.
-That summary feeds the dashboard, the exporter, the uptime ledger, and the
-announcement auto-clear, yet had zero coverage.
+The summary it writes feeds the dashboard, the exporter, the uptime ledger,
+and the announcement auto-clear.
 
-These tests source run_tests.sh in a bash -c harness (its `BASH_SOURCE == $0`
-main guard makes sourcing side-effect-free) with RESULTS_DIR / RUN_DIR /
-TIMESTAMP / SUMMARY_FILE pointed at a tmp dir, drop realistic Rally fixtures
-into RUN_DIR, invoke build_summary, and assert on the produced summary.json.
-Mirrors the harness pattern in test_uptime_ledger.py::record.
+These tests drop realistic Rally fixtures into the run directory of a sourced
+run_tests.sh (shell_testlib.run_harness), invoke build_summary, and assert on
+the produced summary.json.
 """
 from __future__ import annotations
 
 import json
-import subprocess
 from pathlib import Path
 
-from shell_testlib import BASE_PATH, BASH
+from shell_testlib import TIMESTAMP, run_harness
 
-SCRIPT = Path(__file__).resolve().parent / "run_tests.sh"
-
-# build_summary iterates this hardcoded service list (run_tests.sh SERVICES).
+# The default RALLY_SERVICES (os_helpers.sh), which build_summary iterates.
 # Services without a result file are reported as "skipped" (no scenario file)
 # or "failed"/results_missing (scenario file exists).
 SERVICES = ("keystone", "nova", "neutron", "glance", "cinder", "swift")
-
-TIMESTAMP = "20260612T120000Z"
 
 
 # ---------------------------------------------------------------------------
@@ -100,9 +89,6 @@ def build_summary(tmp_path: Path, service_files: dict[str, object],
     """
     run_dir = tmp_path / TIMESTAMP
     run_dir.mkdir(parents=True, exist_ok=True)
-    # build_summary appends to RUN_LOG if it exists; create it like main() does.
-    (run_dir / "run.log").touch()
-
     for service, content in service_files.items():
         path = run_dir / f"{service}.json"
         if isinstance(content, str):
@@ -110,33 +96,14 @@ def build_summary(tmp_path: Path, service_files: dict[str, object],
         else:
             path.write_text(json.dumps(content))
 
-    summary_file = tmp_path / "latest_summary.json"
-    # run_tests.sh derives RUN_DIR/SUMMARY_FILE/RUN_LOG from a freshly computed
-    # TIMESTAMP at source time, so they must be re-assigned AFTER sourcing (the
-    # same post-source override that test_uptime_ledger.py uses for TIMESTAMP).
-    overrides = (
-        f'RUN_DIR="{run_dir}"; TIMESTAMP="{TIMESTAMP}"; '
-        f'SUMMARY_FILE="{summary_file}"; RUN_LOG="{run_dir / "run.log"}"; '
-    )
-    env = {"PATH": BASE_PATH, "RESULTS_DIR": str(tmp_path)}
-    if rally_services is not None:
-        env["RALLY_SERVICES"] = rally_services
     # Pinned so the host's /rally/config never leaks in; empty unless a test
     # writes scenarios there.
-    env["RALLY_CONFIG_DIR"] = str(tmp_path / "config")
-    result = subprocess.run(
-        [
-            BASH,
-            "-c",
-            f'source "{SCRIPT}" && {overrides} build_summary',
-        ],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    env = {"RALLY_CONFIG_DIR": str(tmp_path / "config")}
+    if rally_services is not None:
+        env["RALLY_SERVICES"] = rally_services
+    result = run_harness(tmp_path, "build_summary", env)
     assert result.returncode == 0, f"build_summary failed:\n{result.stderr}\n{result.stdout}"
-    summary = json.loads(summary_file.read_text())
+    summary = json.loads((tmp_path / "latest_summary.json").read_text())
     # The per-run summary.json and latest_summary.json must be identical.
     run_summary = json.loads((run_dir / "summary.json").read_text())
     assert run_summary == summary
@@ -226,7 +193,7 @@ def test_failed_iterations_mark_service_failed(tmp_path: Path) -> None:
 def test_first_error_uses_first_failed_iteration_message(tmp_path: Path) -> None:
     """When several iterations fail, first_error is the message of the FIRST
     one (index 0 of the failed subset), not a later one."""
-    scn = scenario("NovaServers.boot", iterations=3, errors=0)
+    scn = scenario("NovaServers.boot", iterations=3)
     # Hand-craft three iterations: pass, fail("first boom"), fail("second boom").
     scn["result"] = [
         {"duration": 1.0, "timestamp": 1.0, "error": []},
@@ -245,7 +212,7 @@ def test_first_error_falls_back_to_type_when_message_missing(tmp_path: Path) -> 
     """Older/edge Rally error shapes may carry a single element. The jq takes
     .error[1] then falls back to .error[0] so the excerpt is never empty for a
     genuinely failed iteration."""
-    scn = scenario("CinderVolumes.create", iterations=1, errors=0)
+    scn = scenario("CinderVolumes.create", iterations=1)
     scn["result"] = [
         {"duration": 1.0, "timestamp": 1.0, "error": ["LoneErrorString"]},
     ]
@@ -259,14 +226,13 @@ def test_first_error_truncated_to_300_chars(tmp_path: Path) -> None:
     """Long failure messages are truncated server-side so summaries stay small;
     the dashboard relies on this bound rather than truncating client-side."""
     long_msg = "E" * 500
-    scn = scenario("GlanceImages.create", iterations=1, errors=0)
+    scn = scenario("GlanceImages.create", iterations=1)
     scn["result"] = [
         {"duration": 1.0, "timestamp": 1.0,
          "error": ["BigException", long_msg, "trace"]},
     ]
     summary = build_summary(tmp_path, {"glance": [scn]})
     first_error = svc(summary, "glance")["scenarios"][0]["first_error"]
-    assert len(first_error) == 300
     assert first_error == "E" * 300
 
 
@@ -275,25 +241,16 @@ def test_first_error_truncated_to_300_chars(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 def test_sla_failure_marks_service_failed(tmp_path: Path) -> None:
+    # One SLA check passes, one fails: every check must pass.
     summary = build_summary(tmp_path, {
-        "neutron": [scenario("NeutronNetworks.create", iterations=3, errors=0,
-                              sla_success=[False])],
+        "neutron": [scenario("NeutronNetworks.create", iterations=3,
+                              sla_success=[True, False])],
     })
     neutron = svc(summary, "neutron")
     assert neutron["status"] == "failed"
     assert neutron["failed_iterations"] == 0  # no iteration errors
     assert neutron["sla_passed"] is False
     assert neutron["scenarios"][0]["sla"] is False
-
-
-def test_sla_passed_requires_all_sla_checks_to_pass(tmp_path: Path) -> None:
-    # A scenario with mixed SLA results: one passes, one fails -> sla False.
-    summary = build_summary(tmp_path, {
-        "neutron": [scenario("NeutronNetworks.create", iterations=2,
-                              sla_success=[True, False])],
-    })
-    assert svc(summary, "neutron")["sla_passed"] is False
-    assert svc(summary, "neutron")["status"] == "failed"
 
 
 # ---------------------------------------------------------------------------
@@ -385,49 +342,6 @@ def test_missing_result_file_is_skipped(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Mixed run (the realistic case): some pass, some fail, some skip
-# ---------------------------------------------------------------------------
-
-def test_mixed_run_classifies_each_service_independently(tmp_path: Path) -> None:
-    summary = build_summary(tmp_path, {
-        "keystone": [scenario("Authenticate.keystone", iterations=5)],            # pass
-        "nova": [scenario("NovaServers.boot", iterations=4, errors=1)],           # fail (iter error)
-        "neutron": [scenario("NeutronNetworks.create", sla_success=[False])],     # fail (sla)
-        "cinder": "garbage not json",                                             # fail (crash)
-        # glance + swift omitted -> skipped
-    })
-    assert svc(summary, "keystone")["status"] == "passed"
-    assert svc(summary, "nova")["status"] == "failed"
-    assert svc(summary, "neutron")["status"] == "failed"
-    assert svc(summary, "cinder")["status"] == "failed"
-    assert svc(summary, "glance")["status"] == "skipped"
-    assert svc(summary, "swift")["status"] == "skipped"
-
-
-# ---------------------------------------------------------------------------
-# Configured subset flows through build_summary
-# ---------------------------------------------------------------------------
-
-def test_build_summary_honours_trimmed_rally_services(tmp_path: Path) -> None:
-    """With RALLY_SERVICES trimmed to a subset, build_summary's SERVICES array
-    (and thus the summary keys) contains exactly that subset -- a Swift-less
-    cloud no longer carries a permanent swift column. Verifies the parser ->
-    SERVICES -> build_summary wiring end to end."""
-    # Trim the set: only keystone + nova are monitored. (The parser's own
-    # normalization rules are covered by test_parse_rally_services.py.)
-    summary = build_summary(
-        tmp_path,
-        {"nova": [scenario("NovaServers.boot_and_delete", iterations=2)]},
-        rally_services="keystone,nova",
-    )
-    # Exactly the configured services -- swift/cinder/etc. are absent.
-    assert set(summary["services"].keys()) == {"keystone", "nova"}
-    assert summary["services"]["nova"]["status"] == "passed"
-    # keystone had no result file -> skipped (honest signal for a missing scenario).
-    assert summary["services"]["keystone"]["status"] == "skipped"
-
-
-# ---------------------------------------------------------------------------
 # Task that never started -> failed, not skipped
 # ---------------------------------------------------------------------------
 
@@ -463,6 +377,8 @@ def test_missing_results_with_scenario_file_is_failed(tmp_path: Path) -> None:
         {"keystone": [scenario("Authenticate.keystone")]},
         rally_services="keystone,nova,glance",
     )
+    # Exactly the configured services -- swift/cinder/etc. are absent.
+    assert set(summary["services"]) == {"keystone", "nova", "glance"}
     nova = svc(summary, "nova")
     assert nova["status"] == "failed"
     assert nova["error"] == "results_missing"

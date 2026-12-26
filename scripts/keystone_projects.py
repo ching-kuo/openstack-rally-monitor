@@ -4,30 +4,27 @@
 Keystone v3 has no marker pagination for ``GET /v3/projects``: when the
 deployment sets ``[DEFAULT] list_limit`` (or ``[resource] list_limit``) the
 response silently stops at that many entries and carries ``"truncated": true``.
-``openstack project list`` does not surface that flag, so a truncated list
-made live projects look deleted -- and rgw_find_orphaned_users then reported
-their RGW users as orphans (the manual purge reaps empty ones). This module
-reads the raw response and raises :class:`TruncatedListing` instead.
+``openstack project list`` hides that flag, and a truncated list would make live
+projects look deleted (and their RGW users orphaned). This module reads the raw
+response and raises :class:`TruncatedListing` instead.
 
 Two consumers:
   * rgw_helpers.sh -- the bulk list for the orphan anti-join (CLI, no args),
     and, when that list is truncated or fails, per-project existence checks
-    (``--check``: IDs on stdin, one ``<id> exists|gone|error`` line each, all
-    over the same session instead of one ``openstack project show`` process
-    per RGW user). Before reading stdin, ``--check`` first verifies that the
+    (``--check``: IDs on stdin, one ``<id> exists|gone|error`` line each).
+    Before reading stdin, ``--check`` first verifies that the
     token's own ``current_project_id`` exists so an auth or Identity-endpoint
     404 (or an unscoped/domain-scoped token) fails closed with exit 1 and
     prints nothing to stdout.
   * rally_project_tracker.py -- lists only ``c_rally_*`` projects with the
-    server-side inexact filter ``name__startswith`` (keystone/api/projects.py
-    passes ``name`` to build_driver_hints, which accepts ``<attr>__startswith``),
-    so a cloud whose total project count exceeds list_limit does not make every
-    tracker snapshot fail. A Keystone that ignores the filter just returns more
-    projects; callers still match the prefix client-side.
+    server-side filter ``name__startswith``, so a cloud with more projects than
+    list_limit does not make every tracker snapshot fail. A Keystone that
+    ignores the filter just returns more projects; callers still match the
+    prefix client-side.
 
 ID charset: listed IDs are printed only when they match ``^[A-Za-z0-9_-]+$``.
 That must stay a SUPERSET of the implicit-tenant uid charset in
-rgw_helpers.sh (rgw_implicit_project_id / rgw_list_implicit_users:
+rgw_helpers.sh (_rgw_implicit_pairs / rgw_list_implicit_users:
 ``[A-Za-z0-9-]``) -- KEEP IN SYNC -- so an ID omitted here can never match an
 RGW user (omitting it can only hide existence, never invent an orphan, and an
 ID with whitespace could otherwise break line-based consumers).
@@ -63,9 +60,8 @@ def list_projects(conn, name_prefix: str = "") -> list:
     """
     path = f"/projects?name__startswith={name_prefix}" if name_prefix else "/projects"
     response = conn.identity.get(path)
-    status = getattr(response, "status_code", 200)
-    if status >= 400:
-        raise RuntimeError(f"GET /v3{path} returned HTTP {status}")
+    if response.status_code >= 400:
+        raise RuntimeError(f"GET /v3{path} returned HTTP {response.status_code}")
     body = response.json()
     if not isinstance(body, dict) or not isinstance(body.get("projects"), list):
         raise RuntimeError(f"GET /v3{path} returned an unexpected body")
@@ -101,10 +97,9 @@ def project_status(conn, project_id: str) -> str:
               f"{type(exc).__name__} (HTTP {status if isinstance(status, int) else '-'})",
               file=sys.stderr)
         return "error"
-    status = getattr(response, "status_code", 0)
-    if status == 200:
+    if response.status_code == 200:
         return "exists"
-    return "gone" if status == 404 else "error"
+    return "gone" if response.status_code == 404 else "error"
 
 
 def main(argv=None, stdin=None) -> int:

@@ -24,12 +24,11 @@
 # -e PIP_UPLOADED_PRIOR_TO=<UTC date 14 days ago> to the container run; it is an
 # environment input, so it stays out of the recorded header. A security fix
 # that CI's pip-audit step demands overrides the cooldown: raise just that
-# package to its minimum fixed version with -P <name>==<version> (the initial
-# lock did this for certifi, filelock, setuptools and virtualenv).
+# package to its minimum fixed version with -P <name>==<version>.
 
 # Exporter runtime (exporter/rally_exporter.py, served by gunicorn).
-# exporter/requirements.txt names these for local dev and takes their versions
-# from the lock, so this is the only place they are pinned.
+# exporter/requirements.txt names flask and prometheus-client for local dev and
+# takes their versions from the lock, so this is the only place they are pinned.
 flask==3.1.3
 prometheus-client==0.26.0
 gunicorn==26.2.0

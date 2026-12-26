@@ -44,8 +44,6 @@ export function openModal(serviceName, data, runTimestamp) {
 
   title.textContent = `${SERVICE_ICONS[serviceName] || ""} ${serviceName} — Scenario Details`;
 
-  // Built as one string and assigned once: appending with `innerHTML +=`
-  // re-parses the whole body each time.
   const errorText = serviceErrorText(data);
   let html = errorText ? `<div class="scenario-error">${escapeHtml(errorText)}</div>` : "";
 
@@ -60,8 +58,8 @@ export function openModal(serviceName, data, runTimestamp) {
   // run. The target may 404 after retention pruning removes the run directory;
   // that's acceptable -- it opens in a new tab (rel=noopener) and we
   // deliberately do not pre-check. Only shown for a real run timestamp.
-  if (RUN_TIMESTAMP_RE.test(runTimestamp || "")) {
-    const href = `runs/${encodeURIComponent(runTimestamp)}/${encodeURIComponent(serviceName)}.html`;
+  if (RUN_TIMESTAMP_RE.test(runTimestamp)) {
+    const href = `runs/${runTimestamp}/${encodeURIComponent(serviceName)}.html`;
     html +=
       `<a class="report-link" href="${escapeHtml(href)}" target="_blank" rel="noopener">` +
       `Full Rally report ↗</a>`;
@@ -80,32 +78,22 @@ function closeModal() {
   if (!overlay.classList.contains("active")) return;
   overlay.classList.remove("active");
   overlay.setAttribute("aria-hidden", "true");
-  const target = focusTargetAfterClose();
-  if (target) target.focus();
+  // The opener if it is still in the page; else the re-rendered card of the same
+  // service, or the services heading (dom.js serviceCardOrHeading).
+  if (returnFocusTo) {
+    (returnFocusTo.isConnected ? returnFocusTo : serviceCardOrHeading(returnService)).focus();
+  }
   returnFocusTo = null;
   returnService = null;
-}
-
-// The opener if it is still in the page; else the re-rendered card of the same
-// service, or the services heading (dom.js serviceCardOrHeading).
-function focusTargetAfterClose() {
-  if (returnFocusTo && returnFocusTo.isConnected) return returnFocusTo;
-  if (returnFocusTo === null) return null;
-  return serviceCardOrHeading(returnService);
-}
-
-function focusableIn(root) {
-  return Array.from(
-    root.querySelectorAll('a[href], button:not([disabled]), [tabindex]:not([tabindex="-1"])'),
-  );
 }
 
 // Keep Tab and Shift+Tab inside the open dialog.
 function trapFocus(e) {
   const overlay = document.getElementById("modalOverlay");
   if (e.key !== "Tab" || !overlay.classList.contains("active")) return;
-  const focusable = focusableIn(overlay.querySelector(".modal"));
-  if (focusable.length === 0) return;
+  const focusable = overlay
+    .querySelector(".modal")
+    .querySelectorAll('a[href], button:not([disabled]), [tabindex]:not([tabindex="-1"])');
   const first = focusable[0];
   const last = focusable[focusable.length - 1];
   if (e.shiftKey && document.activeElement === first) {

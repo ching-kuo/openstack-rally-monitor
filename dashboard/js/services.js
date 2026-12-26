@@ -3,7 +3,7 @@
  * run failed before any service was tested.
  */
 import { escapeHtml, formatDuration } from "./format.js";
-import { makeActivatable, serviceCardOrHeading } from "./dom.js";
+import { appendText, makeActivatable, serviceCardOrHeading } from "./dom.js";
 import { openModal } from "./modal.js";
 import {
   HEALTH_STATUSES,
@@ -21,19 +21,11 @@ let animateCards = true;
 // Where an aborted run's full log lives. deployment_setup_failed writes
 // <RUN_DIR>/deployment.log (run_tests.sh); every other abort logs to run.log.
 export function runLogHint(summary) {
-  const ts = summary && summary.timestamp;
-  const file = summary && summary.error === "deployment_setup_failed" ? "deployment.log" : "run.log";
-  const dir = RUN_TIMESTAMP_RE.test(ts || "") ? `/results/${ts}` : "/results/<RUN_DIR>";
+  const ts = summary.timestamp;
+  const file = summary.error === "deployment_setup_failed" ? "deployment.log" : "run.log";
+  const dir = RUN_TIMESTAMP_RE.test(ts) ? `/results/${ts}` : "/results/<RUN_DIR>";
   return `Full output: ${dir}/${file} inside the container ` +
     `(docker exec rally-monitor cat ${dir}/${file}).`;
-}
-
-function appendText(parent, tag, className, text) {
-  const el = document.createElement(tag);
-  el.className = className;
-  el.textContent = text;
-  parent.appendChild(el);
-  return el;
 }
 
 // A run with a top-level error has no service results, so the grid would be
@@ -44,7 +36,7 @@ function renderRunErrorCard(grid, summary) {
   appendText(card, "h3", "run-error-title", "The run failed before any service was tested");
   appendText(card, "p", "run-error-code", `Error: ${summary.error}`);
   if (summary.error_detail) {
-    appendText(card, "pre", "run-error-detail", String(summary.error_detail));
+    appendText(card, "pre", "run-error-detail", summary.error_detail);
   }
   appendText(card, "p", "run-error-hint", runLogHint(summary));
   grid.appendChild(card);
@@ -62,15 +54,12 @@ function liveLabel(liveStatus, svcHealth) {
 export function renderServiceCards(summary, history, health) {
   const grid = document.getElementById("servicesGrid");
   const services = (summary && summary.services) || {};
-  // The run timestamp threads into openModal so the modal's "Full Rally report"
-  // link targets the correct run directory: the live latest summary in the
-  // live view, or the pinned historical run's own timestamp.
   const runTimestamp = summary && summary.timestamp;
 
   // A refresh replaces the cards; remember which one had keyboard focus.
   const active = document.activeElement;
   const focusedService =
-    active && active !== grid && grid.contains(active) ? active.dataset.service : undefined;
+    active && grid.contains(active) ? active.dataset.service : undefined;
 
   grid.replaceChildren();
   grid.classList.toggle("animate-in", animateCards);
@@ -89,13 +78,11 @@ export function renderServiceCards(summary, history, health) {
       () => openModal(name, data, runTimestamp),
     );
 
-    // Build mini timeline from history
-    const miniTimeline = ((history && history.runs) || []).map((run) => {
+    const miniTimeline = history.runs.map((run) => {
       const svc = ((run && run.services) || {})[name];
       return svc ? knownStatus(svc.status, SERVICE_STATUSES) : "pending";
     });
 
-    // Live API health indicator
     const svcHealth = health && health.services && health.services[name];
     const liveStatus = knownStatus(svcHealth && svcHealth.status, HEALTH_STATUSES);
     const failures = Number(data && data.failed_iterations) || 0;

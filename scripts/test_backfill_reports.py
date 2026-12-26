@@ -45,10 +45,10 @@ def run_backfill(results_dir: Path) -> subprocess.CompletedProcess:
     )
 
 
-def _make_run(results_dir: Path, ts: str, service: str, *, html: str | None, results=SAMPLE_RESULTS):
+def _make_run(results_dir: Path, ts: str, service: str, *, html: str | None):
     run_dir = results_dir / ts
     run_dir.mkdir(parents=True, exist_ok=True)
-    (run_dir / f"{service}.json").write_text(json.dumps(results))
+    (run_dir / f"{service}.json").write_text(json.dumps(SAMPLE_RESULTS))
     if html is not None:
         (run_dir / f"{service}.html").write_text(html)
     return run_dir

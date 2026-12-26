@@ -6,6 +6,7 @@ from __future__ import annotations
 import atexit
 import os
 import shutil
+import subprocess
 import tempfile
 from pathlib import Path
 
@@ -18,14 +19,10 @@ _REAL_BASH = shutil.which("bash") or "/bin/bash"
 # never to /bin/bash 3.2, without putting anything else from its directory
 # (e.g. all of Homebrew) ahead of the system directories. Removed at exit.
 #
-# The wrapper defaults LANG to C (an unset LANG already means the C locale, so
-# behavior is unchanged). Homebrew's bash links gettext's libintl, whose
-# setlocale() with no LANG/LC_* asks CoreFoundation for the preferred
-# languages; in a forked, non-exec'd subshell that intermittently segfaults
-# (exit 139). The trigger is a function run in a pipeline subshell that uses a
-# temporary locale assignment, e.g. rgw_helpers.sh::_rgw_implicit_pairs'
-# `LC_ALL=C awk` inside `$(_rgw_implicit_pairs <<< "$1" | cut -f2)`. Most
-# tests pass a minimal env without LANG, so it is set here once for all.
+# The wrapper defaults LANG to C (what an unset LANG means anyway): with no
+# LANG/LC_*, the libintl in Homebrew's bash calls CoreFoundation, which
+# intermittently segfaults (exit 139) in a forked subshell. Most tests pass a
+# minimal env without LANG.
 _BASH_DIR = tempfile.mkdtemp(prefix="shell-testlib-bash-")
 BASH = os.path.join(_BASH_DIR, "bash")
 with open(BASH, "w") as wrapper:
@@ -38,21 +35,20 @@ atexit.register(shutil.rmtree, _BASH_DIR, ignore_errors=True)
 BASE_PATH = ":".join([_BASH_DIR, "/usr/local/bin", "/usr/bin", "/bin", "/opt/homebrew/bin"])
 
 
-def write_shim(bin_dir: Path, name: str, body: str) -> Path:
+def write_shim(bin_dir: Path, name: str, body: str) -> None:
     """Write an executable bash shim bin_dir/name running body."""
     bin_dir.mkdir(parents=True, exist_ok=True)
     path = bin_dir / name
     path.write_text("#!/usr/bin/env bash\n" + body)
     path.chmod(0o755)
-    return path
 
 
 def write_curl_config_shim(bin_dir: Path, argv_file: Path, config_file: Path,
-                           tail: str) -> Path:
+                           tail: str) -> None:
     """Write a fake curl that records its argv to argv_file and copies the
     `-K <file>` config (how the scripts pass secrets, never via argv) to
     config_file, then runs the shell snippet tail (e.g. "exit 0\\n")."""
-    return write_shim(
+    write_shim(
         bin_dir, "curl",
         f'printf "%s\\n" "$*" > "{argv_file}"\n'
         'prev=""\n'
@@ -61,3 +57,44 @@ def write_curl_config_shim(bin_dir: Path, argv_file: Path, config_file: Path,
         '  prev="$a"\n'
         "done\n" + tail,
     )
+
+
+RUN_TESTS = Path(__file__).resolve().parent / "run_tests.sh"
+TIMESTAMP = "20260612T120000Z"
+
+
+def run_harness(tmp_path: Path, command: str, extra_env: dict | None = None,
+                bin_dir: Path | None = None, timeout: float = 60) -> subprocess.CompletedProcess:
+    """Source run_tests.sh (its main guard makes that side-effect-free) with
+    RESULTS_DIR=tmp_path and the run pinned to TIMESTAMP, then run command."""
+    run_dir = tmp_path / TIMESTAMP
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "run.log").touch()
+    # RUN_DIR and RUN_LOG derive from a fresh TIMESTAMP at source time, so pin
+    # them after sourcing.
+    overrides = f'TIMESTAMP="{TIMESTAMP}"; RUN_DIR="{run_dir}"; RUN_LOG="{run_dir / "run.log"}"; '
+    path = f"{bin_dir}:{BASE_PATH}" if bin_dir else BASE_PATH
+    env = {"PATH": path, "RESULTS_DIR": str(tmp_path), **(extra_env or {})}
+    return subprocess.run(
+        [BASH, "-c", f'source "{RUN_TESTS}" && {overrides} {command}'],
+        env=env, capture_output=True, text=True, errors="replace", check=False, timeout=timeout,
+    )
+
+
+def fake_rally(tmp_path: Path, start_body: str) -> tuple[Path, dict[str, str]]:
+    """Shim `rally` (calls logged to rally_calls.log; `task start` runs
+    start_body) and create a nova scenario. Returns (bin_dir, env)."""
+    bin_dir = tmp_path / "bin"
+    write_shim(bin_dir, "rally", f"""
+echo "$*" >> "{tmp_path / 'rally_calls.log'}"
+case "$1 $2" in
+  "task start") {start_body} ;;
+  "task list") exit 0 ;;
+  "task results") echo '[]' ;;
+  "task status") echo "Task $3: finished" ;;
+esac
+""")
+    config = tmp_path / "config"
+    (config / "scenarios").mkdir(parents=True)
+    (config / "scenarios" / "nova.yaml").write_text("---\n")
+    return bin_dir, {"RALLY_CONFIG_DIR": str(config)}

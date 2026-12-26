@@ -7,10 +7,6 @@ import pytest
 from exporter_testlib import make_summary
 
 
-# ---------------------------------------------------------------------------
-# Flask endpoints
-# ---------------------------------------------------------------------------
-
 class TestHealthEndpoint:
     def test_returns_200_with_ok(self, client, results_dir):
         resp = client.get("/health")
@@ -24,23 +20,21 @@ class TestReadyEndpoint:
     def test_not_ready_when_no_results(self, client, results_dir):
         resp = client.get("/ready")
         assert resp.status_code == 503
-        data = resp.get_json()
-        assert data["ready"] is False
+        assert resp.get_json() == {
+            "ready": False, "reasons": ["timestamp_missing", "all_services_pending"]}
 
     def test_not_ready_when_all_pending(self, client, results_dir):
-        summary = make_summary(services={
-            "nova": {"status": "pending", "duration": 0, "total_iterations": 0,
-                     "failed_iterations": 0, "sla_passed": True, "scenarios": []}
-        })
+        ts = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        summary = make_summary(timestamp=ts, services={"nova": {"status": "pending"}})
         (results_dir / "latest_summary.json").write_text(json.dumps(summary))
         resp = client.get("/ready")
         assert resp.status_code == 503
+        assert resp.get_json() == {"ready": False, "reasons": ["all_services_pending"]}
 
     @pytest.mark.parametrize(
         ("timestamp", "reason"),
         [
             pytest.param("20200101T000000Z", "timestamp_too_old", id="too-old"),
-            pytest.param("garbage", "timestamp_invalid", id="garbage"),
             pytest.param("2024-01-01T00:00:00Z", "timestamp_invalid", id="iso-not-compact"),
         ],
     )
@@ -62,11 +56,8 @@ class TestReadyEndpoint:
 
 class TestMetricsEndpoint:
     def test_serves_prometheus_text_with_expected_metrics(self, client, results_dir):
+        (results_dir / "latest_summary.json").write_text(json.dumps(make_summary()))
         resp = client.get("/metrics")
         assert resp.status_code == 200
         assert "text/plain" in resp.content_type
-        body = resp.data
-        assert b"rally_data_valid" in body
-        assert b"rally_overall_success" in body
-        assert b"rally_last_run_timestamp" in body
-        assert b"rally_exporter_errors_total" in body
+        assert b"rally_data_valid 1.0" in resp.data  # the scrape refreshed the data

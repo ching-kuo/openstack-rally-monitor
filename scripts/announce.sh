@@ -25,21 +25,9 @@ MAX_BODY_LEN=500
 ISO8601_UTC_RE='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'
 VALID_TYPES_RE='^(incident|maintenance|scheduled)$'
 
-# Set to 1 inside a flock-wrapped subshell so we don't recursively re-flock.
-LOCK_HELD="${LOCK_HELD:-0}"
-
-# Track tmp files so the trap cleans them up on any exit (including failures
-# inside jq), preserving the invariant that a partial write never lands.
-_TMP_FILES=()
-cleanup_tmpfiles() {
-    local rc=$?
-    local f
-    for f in "${_TMP_FILES[@]:-}"; do
-        [[ -n "${f}" && -f "${f}" ]] && rm -f "${f}"
-    done
-    return "${rc}"
-}
-trap cleanup_tmpfiles EXIT
+# Remove write_state_atomic's tmp file on any exit. $$ is the same inside
+# with_state_lock's subshell.
+trap 'rm -f "${STATE_FILE}.tmp.$$"' EXIT
 
 die() {
     echo "announce.sh: $*" >&2
@@ -83,9 +71,9 @@ now_iso() {
 # Validate ISO 8601 UTC strictly *before* the value reaches jq. jq --arg is
 # JSON-safe but accepts any string, so a bogus value like "2026-13-45T99:99:99Z"
 # would write fine and produce NaN in the dashboard's Date.parse, leaving a
-# banner that never expires client-side. The regex catches shape errors
-# (missing Z, wrong separator); python3's datetime catches semantic errors
-# (month 13, day 45, hour 99).
+# banner that never expires client-side. The regex enforces zero padding, which
+# strptime does not require; strptime catches semantic errors (month 13,
+# day 45, hour 99).
 validate_iso8601_utc() {
     local label="$1" value="$2"
     [[ "${value}" =~ ${ISO8601_UTC_RE} ]] || die "${label} must be ISO 8601 UTC (YYYY-MM-DDTHH:MM:SSZ), got: ${value}"
@@ -99,20 +87,18 @@ except ValueError as exc:
 ' "${value}" || die "${label} is not a valid UTC datetime: ${value}"
 }
 
-trim_body() {
-    # Trim leading/trailing whitespace; preserve interior whitespace verbatim.
-    local s="$1"
-    s="${s#"${s%%[![:space:]]*}"}"
-    s="${s%"${s##*[![:space:]]}"}"
-    printf '%s' "${s}"
-}
-
-validate_body() {
+# Print the body with leading/trailing whitespace trimmed (interior whitespace
+# verbatim); die when it is empty or too long. Call it in a plain assignment,
+# not `local x=$(...)`, so set -e sees the failure.
+normalize_body() {
     local body="$1"
+    body="${body#"${body%%[![:space:]]*}"}"
+    body="${body%"${body##*[![:space:]]}"}"
     [[ -n "${body}" ]] || die "body cannot be empty"
     if (( ${#body} > MAX_BODY_LEN )); then
         die "body exceeds ${MAX_BODY_LEN} characters (got ${#body})"
     fi
+    printf '%s' "${body}"
 }
 
 # Read the current state, or return the empty default when the file is absent.
@@ -132,10 +118,8 @@ read_state_or_empty() {
 write_state_atomic() {
     local payload="$1"
     local tmp="${STATE_FILE}.tmp.$$"
-    _TMP_FILES+=("${tmp}")
     mkdir -p "$(dirname "${STATE_FILE}")"
-    # Re-encode via jq so any malformed input fails before mv lands.
-    printf '%s' "${payload}" | jq '.' > "${tmp}"
+    printf '%s\n' "${payload}" > "${tmp}"
     mv "${tmp}" "${STATE_FILE}"
 }
 
@@ -143,13 +127,8 @@ generate_id() {
     local type="$1"
     local ts suffix
     ts=$(date -u +%Y%m%dT%H%M%SZ)
-    # 8 hex chars = 32 bits of entropy. openssl is in the base image; fallback
-    # to /dev/urandom keeps the script portable for local dev environments.
-    if command -v openssl >/dev/null 2>&1; then
-        suffix=$(openssl rand -hex 4)
-    else
-        suffix=$(head -c 4 /dev/urandom | od -An -tx1 | tr -d ' \n')
-    fi
+    # 8 hex chars = 32 bits of entropy.
+    suffix=$(head -c 4 /dev/urandom | od -An -tx1 | tr -d ' \n')
     printf '%s-%s-%s' "${type}" "${ts}" "${suffix}"
 }
 
@@ -161,16 +140,14 @@ generate_id() {
 # still makes the race rare. The lock scope wraps each mutating subcommand,
 # not the entire process, so `list` does not block on a stuck mutator.
 with_state_lock() {
-    if [[ "${LOCK_HELD}" == "1" ]] || ! command -v flock >/dev/null 2>&1; then
+    if ! command -v flock >/dev/null 2>&1; then
         "$@"
         return $?
     fi
     mkdir -p "$(dirname "${ANNOUNCE_LOCK_FILE}")"
     # Bash function can't be exec'd by flock directly; acquire the lock on a
     # dedicated FD inside a subshell, then call the function while holding it.
-    # The subshell inherits LOCK_HELD=1 so nested calls don't re-lock.
     (
-        LOCK_HELD=1
         flock 9
         "$@"
     ) 9>"${ANNOUNCE_LOCK_FILE}"  # os_helpers.sh
@@ -195,8 +172,7 @@ cmd_post() {
     [[ -n "${type}" ]] || die "post requires --type"
     [[ "${type}" =~ ${VALID_TYPES_RE} ]] || die "invalid --type: ${type} (must be incident|maintenance|scheduled)"
 
-    body=$(trim_body "${body}")
-    validate_body "${body}"
+    body=$(normalize_body "${body}")
 
     case "${type}" in
         incident)
@@ -246,7 +222,7 @@ cmd_post() {
 cmd_update() {
     local id="${1:-}"
     [[ -n "${id}" ]] || die "update requires an announcement id"
-    shift || true
+    shift
 
     local body=""
     while [[ $# -gt 0 ]]; do
@@ -256,10 +232,8 @@ cmd_update() {
         esac
     done
 
-    body=$(trim_body "${body}")
-    validate_body "${body}"
+    body=$(normalize_body "${body}")
 
-    [[ -f "${STATE_FILE}" ]] || die "no announcement with id ${id}"
     local current_state
     current_state=$(read_state_or_empty)
 
@@ -317,23 +291,6 @@ cmd_list() {
     read_state_or_empty | jq '.'
 }
 
-# Exact predicate: an unambiguous all-green run requires non-empty .services,
-# no top-level .error field, at least one service with status == "passed",
-# and every service status in {"passed", "skipped"} ("skipped" is neutral,
-# while an all-skipped run is not green).
-# The empty-services and .error checks guard against the deployment_setup_failed
-# summary shape (services: {}, error: "deployment_setup_failed") — `jq all(...)`
-# returns true on empty input, which would silently erase the very banner the
-# operator posted to explain the failure.
-# NOTE: run_lib.sh::record_smoke_result duplicates this predicate for its
-# uptime pass/fail classification — keep the two in sync (and with
-# exporter/rally_exporter.py and dashboard/js/status.js via testdata/run_status_cases.json).
-ALL_GREEN_PREDICATE='
-    (.services | length) > 0
-    and (.error // null) == null
-    and ([.services[].status] | any(. == "passed") and all(. == "passed" or . == "skipped"))
-'
-
 cmd_auto_clear_if_all_green() {
     local summary_file=""
     while [[ $# -gt 0 ]]; do
@@ -380,22 +337,20 @@ cmd_auto_clear_if_all_green() {
 main() {
     [[ $# -gt 0 ]] || { usage; exit 64; }
     local subcommand="$1"; shift
+    local -a run
     case "${subcommand}" in
-        post|update|clear|list|auto-clear-if-all-green)
-            if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
-                usage; exit 0
-            fi
-            ;;
-    esac
-    case "${subcommand}" in
-        post)                     with_state_lock cmd_post "$@" ;;
-        update)                   with_state_lock cmd_update "$@" ;;
-        clear)                    with_state_lock cmd_clear "$@" ;;
-        list)                     cmd_list "$@" ;;
-        auto-clear-if-all-green)  with_state_lock cmd_auto_clear_if_all_green "$@" ;;
+        post)                     run=(with_state_lock cmd_post) ;;
+        update)                   run=(with_state_lock cmd_update) ;;
+        clear)                    run=(with_state_lock cmd_clear) ;;
+        list)                     run=(cmd_list) ;;
+        auto-clear-if-all-green)  run=(with_state_lock cmd_auto_clear_if_all_green) ;;
         -h|--help)                usage; exit 0 ;;
         *) usage; echo "announce.sh: unknown subcommand: ${subcommand}" >&2; exit 64 ;;
     esac
+    if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+        usage; exit 0
+    fi
+    "${run[@]}" "$@"
 }
 
 main "$@"

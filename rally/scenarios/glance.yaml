@@ -17,7 +17,6 @@ GlanceImages.create_and_delete_image:
       users:
         tenants: 1
         users_per_tenant: 1
-        user_choice_method: random
       roles:
         - admin
     sla:
@@ -38,7 +37,6 @@ GlanceImages.create_and_list_image:
       users:
         tenants: 1
         users_per_tenant: 1
-        user_choice_method: random
       roles:
         - admin
     sla:

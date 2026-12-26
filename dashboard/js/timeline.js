@@ -19,11 +19,7 @@ import { RUN_TIMESTAMP_RE, getRunStatus, parseRunHash, servicesWithStatus } from
 
 // Plain-text tooltip/aria detail for one run.
 function runCellDetail(run, status) {
-  if (run.error) {
-    // Deployment-failure shape: surface the error verbatim instead of the
-    // misleading "No service data" (which read as benign).
-    return `Error: ${run.error}`;
-  }
+  if (run.error) return `Error: ${run.error}`;
   const skipped = servicesWithStatus(run.services, "skipped");
   if (status === "failed") {
     const failed = servicesWithStatus(run.services, "failed");
@@ -38,11 +34,28 @@ function runCellDetail(run, status) {
   return "All services passed";
 }
 
+// Put the "selected" mark on the pinned run's cell, take it off the others, and
+// return the marked cell (null for the live view).
+function markPinned(cells) {
+  let selectedCell = null;
+  for (const cell of cells) {
+    const selected = state.pinnedRunTs !== null && cell.dataset.key === String(state.pinnedRunTs);
+    cell.classList.toggle("selected", selected);
+    if (selected) {
+      cell.setAttribute("aria-current", "true");
+      selectedCell = cell;
+    } else {
+      cell.removeAttribute("aria-current");
+    }
+  }
+  return selectedCell;
+}
+
 export function renderTimeline() {
   const container = document.getElementById("timeline");
   const countBadge = document.getElementById("timelineCount");
 
-  const runs = state.history.runs || [];
+  const runs = state.history.runs;
   countBadge.textContent = plural(runs.length, "run");
   setSpanLabel("timelineSpan", runs);
 
@@ -53,26 +66,19 @@ export function renderTimeline() {
 
   const hadFocus = focusedKey(container);
   container.replaceChildren();
-  let selectedCell = null;
   const cells = runs.map((run, i) => {
     const status = getRunStatus(run);
     const when = formatTimestamp(run.timestamp);
     const detail = runCellDetail(run, status);
     const cell = document.createElement("div");
-    cell.className = `timeline-cell ${status} ${tooltipEdgeClass(i, runs.length)}`.trim();
+    cell.className = `timeline-cell ${status} ${tooltipEdgeClass(i, runs.length)}`;
     cell.dataset.key = String(run.timestamp);
-    if (state.pinnedRunTs !== null && run.timestamp === state.pinnedRunTs) {
-      cell.classList.add("selected");
-      cell.setAttribute("aria-current", "true");
-      selectedCell = cell;
-    }
     cell.innerHTML = tooltipHtml(when, detail);
-    // Click or Enter/Space pins this run into the Core Services view.
     makeActivatable(cell, `Run ${when}: ${detail}. Show this run`, () => selectRun(run.timestamp));
     container.appendChild(cell);
     return cell;
   });
-  placeRovingFocus(cells, selectedCell, hadFocus);
+  placeRovingFocus(cells, markPinned(cells), hadFocus);
 }
 
 // main.js registers a function that runs a fresh refresh (after any in-flight
@@ -88,7 +94,7 @@ export function setRefreshHook(fn) {
 
 function pinnedRun() {
   if (state.pinnedRunTs === null) return null;
-  return (state.history.runs || []).find((r) => r.timestamp === state.pinnedRunTs) || null;
+  return state.history.runs.find((r) => r.timestamp === state.pinnedRunTs) || null;
 }
 
 function setHash(ts) {
@@ -99,7 +105,6 @@ function setHash(ts) {
 
 function showNotice(text) {
   const notice = document.getElementById("runNotice");
-  if (!notice) return;
   notice.textContent = text;
   notice.hidden = !text;
 }
@@ -110,7 +115,7 @@ function showNotice(text) {
 // history refresh is in flight, the pin and the #run= hash are kept and the
 // live view shows meanwhile: a failed or slow fetch must not erase a permalink.
 export function renderSelection() {
-  const runs = state.history.runs || [];
+  const runs = state.history.runs;
   const pinned = pinnedRun();
   if (state.pinnedRunTs !== null && !pinned) {
     if (state.historyLoaded && checkingRunTs !== state.pinnedRunTs) {
@@ -146,18 +151,8 @@ export function renderSelection() {
 function markSelected() {
   const container = document.getElementById("timeline");
   const cells = Array.from(container.querySelectorAll(".timeline-cell"));
-  let selectedCell = null;
-  for (const cell of cells) {
-    const selected = state.pinnedRunTs !== null && cell.dataset.key === String(state.pinnedRunTs);
-    cell.classList.toggle("selected", selected);
-    if (selected) {
-      cell.setAttribute("aria-current", "true");
-      selectedCell = cell;
-    } else {
-      cell.removeAttribute("aria-current");
-    }
-  }
   if (cells.length === 0) return;
+  const selectedCell = markPinned(cells);
   const key = focusedKey(container);
   const focused = key === null ? null : cells.find((c) => c.dataset.key === key);
   setRovingTabStop(cells, focused || selectedCell);
@@ -192,17 +187,14 @@ export function applyLocationHash() {
   state.pinnedRunTs = ts;
   showNotice("");
   markSelected();
-  if (!pinnedRun() && state.historyLoaded && refreshHistory) {
+  if (!pinnedRun() && state.historyLoaded) {
     checkingRunTs = ts;
     renderSelection();
-    Promise.resolve(refreshHistory())
-      .catch(() => {})
-      .finally(() => {
-        if (checkingRunTs !== ts) return;
-        checkingRunTs = null;
-        markSelected();
-        renderSelection();
-      });
+    refreshHistory().finally(() => {
+      if (checkingRunTs !== ts) return;
+      checkingRunTs = null;
+      renderSelection();
+    });
     return;
   }
   renderSelection();

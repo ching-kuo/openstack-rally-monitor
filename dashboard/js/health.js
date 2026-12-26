@@ -10,17 +10,13 @@ import { HEALTH_STATUSES, knownStatus, servicesWithStatus } from "./status.js";
 // data files written before the uptime feature have none).
 export function renderUptimeBadge(id, uptime) {
   const badge = document.getElementById(id);
-  if (!badge) return;
   if (!uptime || typeof uptime.percent !== "number") {
     badge.hidden = true;
-    badge.removeAttribute("title");
     return;
   }
   badge.textContent = `${uptime.percent}% uptime / ${uptime.window_days}d`;
 
-  // Hover tooltip with the underlying counts. The two uptime objects use
-  // different field names -- smoke uptime: runs_passed/runs_total; API uptime:
-  // checks_up/checks_total -- so detect whichever pair is present.
+  // Hover tooltip with the counts; smoke and API uptime name them differently.
   let up;
   let total;
   let noun;
@@ -49,9 +45,8 @@ export function healthCellDetail(status, services) {
   if (status === "degraded") {
     // List the slow services with their latencies so the tooltip reads e.g.
     // "Degraded: nova (6200ms)".
-    const slowSvcs = Object.entries(services || {})
-      .filter(([, v]) => v && v.status === "degraded")
-      .map(([k, v]) => `${k} (${v.latency_ms}ms)`);
+    const slowSvcs = servicesWithStatus(services, "degraded")
+      .map((k) => `${k} (${services[k].latency_ms}ms)`);
     return `Degraded: ${slowSvcs.join(", ")}`;
   }
   if (status === "up") return "All services up";
@@ -77,11 +72,9 @@ export function renderHealthTimeline(healthHistory) {
     }
   }
 
-  const showing = checks.length;
-  const total = allChecks.length;
-  countBadge.textContent = showing < total
-    ? `${showing} of ${total} checks`
-    : plural(total, "check");
+  countBadge.textContent = checks.length < allChecks.length
+    ? `${checks.length} of ${allChecks.length} checks`
+    : plural(allChecks.length, "check");
 
   if (checks.length === 0) {
     container.innerHTML =
@@ -96,7 +89,7 @@ export function renderHealthTimeline(healthHistory) {
     const when = formatTimestamp(check && check.timestamp);
     const detail = healthCellDetail(status, check && check.services);
     const cell = document.createElement("div");
-    cell.className = `htl-cell ${status} ${tooltipEdgeClass(i, checks.length)}`.trim();
+    cell.className = `htl-cell ${status} ${tooltipEdgeClass(i, checks.length)}`;
     // Keyed by check time, so focus follows the same check as the row shifts.
     cell.dataset.key = String(check && check.timestamp);
     cell.setAttribute("role", "img");

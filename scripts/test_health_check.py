@@ -73,9 +73,9 @@ def test_timed_out_check_is_stamped_at_completion(tmp_path: Path) -> None:
 
 
 def test_malformed_numeric_env_does_not_freeze_history(tmp_path: Path) -> None:
-    """A unit-suffixed UPTIME_WINDOW_DAYS ("30d") or a zero interval used to
-    abort the bash arithmetic AFTER health.json was written, so the history
-    silently stopped growing. Invalid values now fall back to the defaults."""
+    """A unit-suffixed UPTIME_WINDOW_DAYS ("30d") or a zero interval falls back
+    to the default: it would otherwise abort the bash arithmetic AFTER
+    health.json is written, and the history would silently stop growing."""
     result = run_check(tmp_path, "exit 124\n", RALLY_SERVICES="keystone",
                        UPTIME_WINDOW_DAYS="30d", HEALTH_CHECK_INTERVAL="0")
     assert result.returncode == 0, result.stderr
@@ -119,12 +119,14 @@ def test_unusable_checker_output_publishes_all_down(tmp_path: Path, checker: str
     health = json.loads((tmp_path / "health.json").read_text())
     assert health["overall"] == "down"
     assert set(health["services"]) == {"keystone", "nova"}
+    assert all(s["status"] == "down" and s["latency_ms"] == 0
+               for s in health["services"].values())
     assert not (tmp_path / "health.json.tmp").exists()
 
 
 @pytest.mark.parametrize(("days", "interval", "cap"), [
     pytest.param("1", "15", 672, id="floored-at-672"),   # 1*24*60/15 = 96
-    pytest.param("8", "15", 768, id="window-over-interval"),
+    pytest.param("3", "5", 864, id="window-over-interval"),
 ])
 def test_history_cap(tmp_path: Path, days: str, interval: str, cap: int) -> None:
     """The cap is UPTIME_WINDOW_DAYS*24*60/HEALTH_CHECK_INTERVAL, floored at

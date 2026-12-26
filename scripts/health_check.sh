@@ -9,7 +9,7 @@
 # (one openstacksdk session, one Keystone token) and times one read-only GET
 # per service. This script is the cron wrapper: it holds the lock, writes
 # health.json atomically, appends to the rolling history via the shipped jq
-# filter, and logs per-service status. See CLAUDE.md "Health check refactor".
+# filter, and logs per-service status.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -22,8 +22,8 @@ HEALTH_FILE="${RESULTS_DIR}/health.json"
 
 log() { echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] [health-check] $*" >&2; }
 
-# Validated up front: bad values used to abort the history arithmetic below
-# AFTER health.json was written, silently freezing health_history.json.
+# Validated up front: a bad value would abort the history arithmetic below
+# AFTER health.json is written, silently freezing health_history.json.
 UPTIME_WINDOW_DAYS=$(or_default normalize_days "${UPTIME_WINDOW_DAYS-}" 30 UPTIME_WINDOW_DAYS)
 CHECK_INTERVAL=$(or_default normalize_interval "${HEALTH_CHECK_INTERVAL-}" 15 HEALTH_CHECK_INTERVAL)
 
@@ -56,12 +56,9 @@ if timeout "${CHECK_TIMEOUT_SECONDS}" python3 "${SCRIPT_DIR}/api_health_check.py
 else
     log "ERROR: api_health_check.py failed, timed out, or emitted invalid JSON; writing all-down health document."
     rm -f "${HEALTH_FILE}.tmp"
-    # The all-down set honors RALLY_SERVICES like the checker itself (keystone
-    # always present), so a trimmed deployment never gains phantom down
-    # services that would depress API uptime and create stale Prometheus label
-    # series. The shipped filter file is used (rather than an inline program)
-    # so tests exercise exactly this code path; normalization rules and the
-    # keep-in-sync contract are documented in health_fallback_filter.jq.
+    # The all-down set honors RALLY_SERVICES (see health_fallback_filter.jq), so
+    # a trimmed deployment never gains phantom down services that would depress
+    # API uptime and create stale Prometheus label series.
     #
     # Stamped NOW, at publish time, like the checker's own document (its
     # timestamp is taken when the checks finish). The exporter's staleness
@@ -71,12 +68,10 @@ else
     jq -n -f "${SCRIPT_DIR}/health_fallback_filter.jq" \
           --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
           --arg raw "${RALLY_SERVICES:-}" \
-          --arg default "keystone,nova,neutron,glance,cinder,swift" \
+          --arg default "${DEFAULT_RALLY_SERVICES}" \
         > "${HEALTH_FILE}.tmp" && mv "${HEALTH_FILE}.tmp" "${HEALTH_FILE}"
 fi
 
-# Log per-service status from the produced JSON so the log stays as informative
-# as the old per-check log lines (status + latency for every service).
 while IFS=$'\t' read -r svc status ms; do
     log "  ${svc}: ${status} (${ms}ms)"
 done < <(jq -r '.services | to_entries[] | "\(.key)\t\(.value.status)\t\(.value.latency_ms)"' "${HEALTH_FILE}")

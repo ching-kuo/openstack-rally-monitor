@@ -1,7 +1,5 @@
-# Dependabot keeps the now-pinned dependencies current as reviewable PRs that
-# run the CI test and audit jobs (build-push.yml), instead of versions drifting
-# silently on rebuilds. See docker/requirements.in for why the OpenStack
-# toolchain is pinned in the first place.
+# Dependabot keeps the pinned dependencies current as reviewable PRs that run
+# the CI test and audit jobs (build-push.yml).
 #
 # The pip and github-actions ecosystems wait out a 14-day cooldown after a
 # release before proposing it, so a freshly published (possibly compromised or
@@ -9,18 +7,9 @@
 # (pip advisories) are not delayed by the cooldown.
 version: 2
 updates:
-  # Image Python deps. The direct pins (flask, prometheus-client, gunicorn,
-  # rally-openstack, rally, python-openstackclient) live in
-  # docker/requirements.in; docker/requirements.txt is the hashed pip-compile
-  # lockfile generated from it, which the Dockerfile installs with
-  # --require-hashes. Keeping the pins in the .in file is what lets this job
-  # regenerate the lock in the same PR as the bump: Dependabot only re-runs
-  # pip-compile for requirements declared in an .in file (confirmed by the
-  # python-openstackclient 10.5.0 PR); exporter/test_requirements_lock.py fails
-  # a PR whose pins and lock disagree.
-  #
-  # patch_rally.py patches Rally internals, so OpenStack toolchain bumps must
-  # land as reviewed PRs, never as a transparent rebuild.
+  # Image Python deps. Keep the direct pins in docker/requirements.in, not in
+  # requirements.txt: that lets this job regenerate the lock in the same PR as
+  # the bump (requirements.in explains this and why the toolchain is pinned).
   - package-ecosystem: "pip"
     directory: "/docker"
     schedule:
@@ -42,7 +31,7 @@ updates:
 
   # pip-audit for the CI audit job: pinned in requirements-audit.in, with the
   # hashed pip-compile lock requirements-audit.txt. Same .in layout as /docker,
-  # so the lock should be regenerated with each bump (also unconfirmed).
+  # so the lock should be regenerated with each bump (unconfirmed).
   - package-ecosystem: "pip"
     directory: "/.github/ci"
     schedule:

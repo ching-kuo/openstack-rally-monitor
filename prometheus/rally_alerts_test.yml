@@ -39,10 +39,14 @@ tests:
     input_series:
       - series: 'rally_service_status{service="nova",job="rally",instance="a:9101"}'
         values: '0x30'
+      - series: 'rally_task_success{service="nova",scenario="Boot",job="rally",instance="a:9101"}'
+        values: '0x30'
+      - series: 'rally_task_sla_passed{service="nova",scenario="Boot",job="rally",instance="a:9101"}'
+        values: '0x30'
       - series: 'rally_data_valid{job="rally",instance="a:9101"}'
         values: '0x30'
     promql_expr_test:
-      - expr: ALERTS{alertname="RallyServiceDown"}
+      - expr: ALERTS{alertname=~"RallyServiceDown|RallyTestFailure|RallySLABreach"}
         eval_time: 20m
         exp_samples: []
 

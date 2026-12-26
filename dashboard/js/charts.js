@@ -7,7 +7,7 @@ import { orderedServiceUnion } from "./status.js";
 
 // Health history retains up to UPTIME_WINDOW_DAYS of checks (for the uptime
 // figure); cap what the chart plots so it stays readable and cheap.
-// 672 = 7 days at 15-min intervals, the chart's historical span.
+// 672 = 7 days at the default 15-min interval.
 const HEALTH_CHART_MAX_POINTS = 672;
 
 const charts = {};
@@ -40,10 +40,7 @@ function withAlpha(color, alpha) {
 }
 
 function prefersReducedMotion() {
-  return (
-    typeof globalThis.matchMedia === "function" &&
-    globalThis.matchMedia("(prefers-reduced-motion: reduce)").matches
-  );
+  return globalThis.matchMedia("(prefers-reduced-motion: reduce)").matches;
 }
 
 // Show the canvas or the "Not enough data yet" note in its place. A line needs
@@ -51,8 +48,7 @@ function prefersReducedMotion() {
 function toggleEmpty(canvasId, empty) {
   const canvas = document.getElementById(canvasId);
   canvas.hidden = empty;
-  const note = canvas.parentElement.querySelector(".chart-empty");
-  if (note) note.hidden = !empty;
+  canvas.parentElement.querySelector(".chart-empty").hidden = !empty;
   return canvas;
 }
 
@@ -124,15 +120,14 @@ function drawLineChart(canvasId, items, valueOf, { yTitle, fill, pointRadius, be
 }
 
 export function renderCharts(history) {
-  // Only runs that have actual service data. The service list is the union of
-  // all runs, so a service added via RALLY_SERVICES appears immediately.
-  const runs = ((history && history.runs) || []).filter(
+  // Only runs that have actual service data.
+  const runs = history.runs.filter(
     (r) => Object.keys((r && r.services) || {}).length > 0,
   );
   drawLineChart(
     "durationChart",
     runs,
-    (run, svc) => ((run.services || {})[svc] || {}).duration || 0,
+    (run, svc) => (run.services[svc] || {}).duration || 0,
     { yTitle: "Seconds", fill: true, pointRadius: 3, beginAtZero: false },
   );
 }
@@ -144,7 +139,7 @@ export function renderHealthChart(healthHistory) {
   drawLineChart(
     "healthLatencyChart",
     checks,
-    (check, svc) => ((check.services || {})[svc] || {}).latency_ms ?? null,
+    (check, svc) => (check.services[svc] || {}).latency_ms ?? null,
     { yTitle: "Latency (ms)", fill: false, pointRadius: 2, beginAtZero: true, maxTicks: 8 },
   );
 }

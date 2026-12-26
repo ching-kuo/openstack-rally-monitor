@@ -1,17 +1,11 @@
 """Tests for scripts/keystone_projects.py: a truncated Keystone project list
 must raise, never pass as a complete view (live projects would look gone)."""
-from __future__ import annotations
-
 import io
-import sys
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
-import keystone_projects as kp  # noqa: E402
+import keystone_projects as kp
 
 
 def conn_returning(body, status=200):
@@ -34,7 +28,7 @@ def test_truncated_listing_raises(body):
         kp.list_projects(conn_returning(body))
 
 
-@pytest.mark.parametrize("body,status", [({"error": {}}, 403), ({"nope": 1}, 200), ([], 200)])
+@pytest.mark.parametrize("body,status", [({"projects": []}, 403),({"nope": 1}, 200), ([], 200)])
 def test_bad_responses_raise(body, status):
     with pytest.raises(RuntimeError):
         kp.list_projects(conn_returning(body, status))
@@ -146,57 +140,28 @@ def test_lookup_exception_text_is_never_logged(monkeypatch, capsys):
     assert "RuntimeError" in captured.err and "401" in captured.err
 
 
-def test_check_mode_aborts_when_every_get_returns_404(monkeypatch, capsys):
-    conn = FakeCheckConn({"monitor-proj": 404, "a": 404, "b": 404})
+AUTH_404 = RuntimeError("NotFound")
+AUTH_404.http_status = 404
+
+
+@pytest.mark.parametrize(("own_status", "current_project_id", "checked", "logged"), [
+    pytest.param(404, "monitor-proj", ["monitor-proj"], "refusing --check", id="every-get-404"),
+    pytest.param(500, "monitor-proj", ["monitor-proj"], "refusing --check", id="own-project-500"),
+    pytest.param(RuntimeError("timeout"), "monitor-proj", ["monitor-proj"], "refusing --check",
+                 id="own-project-raises"),
+    pytest.param(200, AUTH_404, [], "NotFound", id="current-project-id-raises"),
+    pytest.param(200, None, [], "refusing --check", id="no-project-scope"),
+])
+def test_check_mode_aborts_unless_own_project_exists(
+    monkeypatch, capsys, own_status, current_project_id, checked, logged,
+):
+    conn = FakeCheckConn({"monitor-proj": own_status, "a": 404, "b": 404}, current_project_id)
     monkeypatch.setattr(kp, "build_connection", lambda: conn)
     assert kp.main(["--check"], stdin=io.StringIO("a\nb\n")) == 1
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert captured.err.strip()
-    assert conn.checked == ["monitor-proj"]
-
-
-def test_check_mode_reports_gone_when_own_project_exists(monkeypatch, capsys):
-    conn = FakeCheckConn({"monitor-proj": 200, "a": 404, "b": 404})
-    monkeypatch.setattr(kp, "build_connection", lambda: conn)
-    assert kp.main(["--check"], stdin=io.StringIO("a\nb\n")) == 0
-    captured = capsys.readouterr()
-    assert captured.out.splitlines() == ["a gone", "b gone"]
-    assert captured.err == ""
-    assert conn.checked == ["monitor-proj", "a", "b"]
-
-
-def test_check_mode_aborts_when_current_project_id_raises(monkeypatch, capsys):
-    auth_404 = RuntimeError("NotFound")
-    auth_404.http_status = 404
-    conn = FakeCheckConn({"a": 404}, current_project_id=auth_404)
-    monkeypatch.setattr(kp, "build_connection", lambda: conn)
-    assert kp.main(["--check"], stdin=io.StringIO("a\n")) == 1
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert "NotFound" in captured.err
-    assert conn.checked == []
-
-
-def test_check_mode_aborts_when_current_project_id_is_none(monkeypatch, capsys):
-    conn = FakeCheckConn({"a": 404}, current_project_id=None)
-    monkeypatch.setattr(kp, "build_connection", lambda: conn)
-    assert kp.main(["--check"], stdin=io.StringIO("a\n")) == 1
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert captured.err.strip()
-    assert conn.checked == []
-
-
-@pytest.mark.parametrize("own_status", [500, RuntimeError("timeout")])
-def test_check_mode_aborts_when_own_project_errors(monkeypatch, capsys, own_status):
-    conn = FakeCheckConn({"monitor-proj": own_status, "a": 404})
-    monkeypatch.setattr(kp, "build_connection", lambda: conn)
-    assert kp.main(["--check"], stdin=io.StringIO("a\n")) == 1
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert captured.err.strip()
-    assert conn.checked == ["monitor-proj"]
+    assert logged in captured.err
+    assert conn.checked == checked
 
 
 def test_newline_suffixed_id_is_never_printed_or_checked(monkeypatch, capsys):

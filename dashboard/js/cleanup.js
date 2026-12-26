@@ -17,8 +17,7 @@ const RESOURCE_TYPES = [
 ];
 
 // Notes explaining the badge: a blind scan, RGW orphans, context leftovers.
-function cleanupNotes(cleanup) {
-  const c = cleanup || {};
+function cleanupNotes(c) {
   const notes = [];
   if (c.openstack_scan_status === "error") {
     notes.push(
@@ -76,11 +75,9 @@ export function renderCleanup(cleanup) {
   badge.textContent = text;
   badge.className = `section-badge ${cls}`;
 
-  if (note) {
-    const notes = cleanupNotes(c);
-    note.textContent = notes.join(" ");
-    note.hidden = notes.length === 0;
-  }
+  const notes = cleanupNotes(c);
+  note.textContent = notes.join(" ");
+  note.hidden = notes.length === 0;
 
   // Every interpolated value is a toCount() number or a fixed label.
   const details = c.details || {};

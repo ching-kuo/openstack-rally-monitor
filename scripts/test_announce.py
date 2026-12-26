@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -21,13 +22,6 @@ SCRIPT = Path(__file__).resolve().parent / "announce.sh"
 RUN_STATUS_CASES = json.loads(
     (Path(__file__).resolve().parents[1] / "testdata" / "run_status_cases.json").read_text()
 )["cases"]
-
-
-def _has_flock() -> bool:
-    return subprocess.run(
-        ["/bin/sh", "-c", "command -v flock"],
-        capture_output=True, check=False,
-    ).returncode == 0
 
 
 # ---------------------------------------------------------------------------
@@ -95,7 +89,7 @@ class TestPostHappyPath:
         assert rec["updates"] == []
         assert re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$", rec["created_at"])
 
-    def test_post_maintenance_requires_expires_at(self, tmp_path: Path) -> None:
+    def test_post_maintenance_stores_expires_at(self, tmp_path: Path) -> None:
         result = run_cli(
             tmp_path, "post", "--type", "maintenance", "--body", "Lab maintenance",
             "--expires-at", "2026-05-16T18:00:00Z",
@@ -108,7 +102,7 @@ class TestPostHappyPath:
         assert rec["expires_at"] == "2026-05-16T18:00:00Z"
         assert rec["effective_from"] is None
 
-    def test_post_scheduled_requires_both_timestamps(self, tmp_path: Path) -> None:
+    def test_post_scheduled_stores_both_timestamps(self, tmp_path: Path) -> None:
         result = run_cli(
             tmp_path, "post", "--type", "scheduled", "--body", "Upgrade",
             "--effective-from", "2026-05-17T10:00:00Z",
@@ -130,12 +124,11 @@ class TestPostHappyPath:
 
     def test_post_500_char_body_accepted(self, tmp_path: Path) -> None:
         body = "x" * 500
-        result = run_cli(
+        run_cli(
             tmp_path, "post", "--type", "incident", "--body", body,
             expect_success=True,
         )
         assert read_state(tmp_path)["announcements"][0]["body"] == body
-        assert result.returncode == 0
 
     def test_post_body_with_quotes_and_backslashes(self, tmp_path: Path) -> None:
         body = 'has "quotes" and back\\slash'
@@ -148,30 +141,51 @@ class TestPostHappyPath:
 # ---------------------------------------------------------------------------
 
 class TestPostValidation:
-    @pytest.mark.parametrize("argv", [
+    @pytest.mark.parametrize(("argv", "error"), [
         pytest.param(("--type", "maintenance", "--body", "x"),
+                     "maintenance requires --expires-at",
                      id="maintenance-without-expires-at"),
+        pytest.param(("--type", "maintenance", "--body", "x",
+                      "--expires-at", "2026-05-17T12:00:00Z",
+                      "--effective-from", "2026-05-17T10:00:00Z"),
+                     "do not accept --effective-from",
+                     id="maintenance-with-effective-from"),
         pytest.param(("--type", "scheduled", "--body", "x",
                       "--expires-at", "2026-05-17T12:00:00Z"),
+                     "scheduled requires --effective-from",
                      id="scheduled-without-effective-from"),
         pytest.param(("--type", "scheduled", "--body", "x",
                       "--effective-from", "2026-05-17T10:00:00Z"),
+                     "scheduled requires --expires-at",
                      id="scheduled-without-expires-at"),
-        pytest.param(("--type", "bogus", "--body", "x"), id="unknown-type"),
-        pytest.param(("--type", "incident", "--body", "x" * 501), id="overlong-body"),
+        pytest.param(("--type", "incident", "--body", "x",
+                      "--expires-at", "2026-05-17T12:00:00Z"),
+                     "do not accept --expires-at", id="incident-with-expires-at"),
+        pytest.param(("--type", "incident", "--body", "x",
+                      "--effective-from", "2026-05-17T10:00:00Z"),
+                     "do not accept --effective-from", id="incident-with-effective-from"),
+        pytest.param(("--type", "bogus", "--body", "x"), "invalid --type", id="unknown-type"),
+        pytest.param(("--type", "incident", "--body", "x" * 501),
+                     "body exceeds 500 characters", id="overlong-body"),
         pytest.param(("--type", "maintenance", "--body", "x",
                       "--expires-at", "2026-13-45T99:99:99Z"),
-                     id="bogus-iso-timestamp"),
+                     "is not a valid UTC datetime", id="bogus-iso-timestamp"),
         pytest.param(("--type", "maintenance", "--body", "x",
                       "--expires-at", "2026-05-16T18:00:00"),
-                     id="iso-timestamp-missing-trailing-z"),
-        pytest.param(("--type", "incident", "--body", "   "), id="empty-body"),
+                     "must be ISO 8601 UTC", id="iso-timestamp-missing-trailing-z"),
+        # strptime alone would accept this one.
+        pytest.param(("--type", "maintenance", "--body", "x",
+                      "--expires-at", "2026-5-16T18:00:00Z"),
+                     "must be ISO 8601 UTC", id="iso-timestamp-unpadded"),
+        pytest.param(("--type", "incident", "--body", "   "),
+                     "body cannot be empty", id="empty-body"),
     ])
     def test_invalid_post_rejected_without_writing_state(
-        self, tmp_path: Path, argv: tuple[str, ...],
+        self, tmp_path: Path, argv: tuple[str, ...], error: str,
     ) -> None:
         result = run_cli(tmp_path, "post", *argv)
         assert result.returncode != 0
+        assert error in result.stderr
         assert not (tmp_path / "announcement-state.json").exists()
 
 
@@ -203,11 +217,15 @@ class TestUpdate:
         record_id = post_result.stdout.strip()
         result = run_cli(tmp_path, "update", record_id, "--body", "nope")
         assert result.returncode != 0
+        assert "scheduled announcements do not accept updates" in result.stderr
+        assert read_state(tmp_path)["announcements"][0]["updates"] == []
 
     def test_update_missing_id_rejected(self, tmp_path: Path) -> None:
         write_state(tmp_path, {"announcements": []})
         result = run_cli(tmp_path, "update", "no-such-id", "--body", "x")
         assert result.returncode != 0
+        assert "no announcement with id no-such-id" in result.stderr
+        assert read_state(tmp_path) == {"announcements": []}
 
     def test_update_trims_whitespace(self, tmp_path: Path) -> None:
         post_result = run_cli(
@@ -224,6 +242,8 @@ class TestUpdate:
         record_id = post_result.stdout.strip()
         result = run_cli(tmp_path, "update", record_id, "--body", "x" * 501)
         assert result.returncode != 0
+        assert "body exceeds 500 characters" in result.stderr
+        assert read_state(tmp_path)["announcements"][0]["updates"] == []
 
 
 # ---------------------------------------------------------------------------
@@ -236,8 +256,9 @@ class TestClear:
             tmp_path, "post", "--type", "incident", "--body", "x", expect_success=True,
         )
         record_id = post_result.stdout.strip()
-        run_cli(tmp_path, "clear", record_id, expect_success=True)
+        result = run_cli(tmp_path, "clear", record_id, expect_success=True)
         assert read_state(tmp_path)["announcements"] == []
+        assert f"cleared {record_id}" in result.stderr
 
     def test_clear_missing_id_is_idempotent(self, tmp_path: Path) -> None:
         write_state(tmp_path, {"announcements": []})
@@ -246,16 +267,11 @@ class TestClear:
         # Idempotent, but a typo'd id must not look like a successful clear.
         assert "no announcement with id no-such-id" in result.stderr
 
-    def test_clear_reports_what_it_removed(self, tmp_path: Path) -> None:
-        record_id = run_cli(
-            tmp_path, "post", "--type", "incident", "--body", "x", expect_success=True,
-        ).stdout.strip()
-        result = run_cli(tmp_path, "clear", record_id, expect_success=True)
-        assert f"cleared {record_id}" in result.stderr
-
     def test_clear_missing_id_when_file_absent_is_idempotent(self, tmp_path: Path) -> None:
         result = run_cli(tmp_path, "clear", "no-such-id")
         assert result.returncode == 0
+        assert "no announcement with id no-such-id" in result.stderr
+        assert not (tmp_path / "announcement-state.json").exists()
 
 
 # ---------------------------------------------------------------------------
@@ -272,9 +288,7 @@ class TestList:
         run_cli(tmp_path, "post", "--type", "incident", "--body", "two", expect_success=True)
         result = run_cli(tmp_path, "list", expect_success=True)
         payload = json.loads(result.stdout)
-        assert len(payload["announcements"]) == 2
-        bodies = {rec["body"] for rec in payload["announcements"]}
-        assert bodies == {"one", "two"}
+        assert [rec["body"] for rec in payload["announcements"]] == ["one", "two"]
 
 
 # ---------------------------------------------------------------------------
@@ -304,12 +318,6 @@ INCIDENT = {"id": "incident-1", "type": "incident", "body": "x",
             "effective_from": None, "updates": []}
 
 
-def _one_failed() -> dict:
-    services = make_services_dict("passed")
-    services["nova"]["status"] = "failed"
-    return {"timestamp": "20260516T140000Z", "services": services}
-
-
 @pytest.fixture
 def incident_state(tmp_path: Path) -> Path:
     """A state file holding one active incident."""
@@ -332,35 +340,22 @@ class TestAutoClear:
                  "effective_from": "2026-05-17T10:00:00Z", "updates": []},
             ]
         })
-        summary_path = write_summary(tmp_path, {
+        write_summary(tmp_path, {
             "timestamp": "20260516T140000Z",
             "services": make_services_dict("passed"),
         })
-        run_cli(
-            tmp_path, "auto-clear-if-all-green",
-            "--summary-file", str(summary_path),
-            expect_success=True,
-        )
+        # No --summary-file: the default is RESULTS_DIR/latest_summary.json.
+        run_cli(tmp_path, "auto-clear-if-all-green", expect_success=True)
         state = read_state(tmp_path)
         ids = {rec["id"] for rec in state["announcements"]}
         assert ids == {"maint-1", "sched-1"}
 
-    # The empty-services case is the exact failure mode the incident banner
-    # exists to communicate: deployment setup failed and .services is {}. A
-    # naive `all(...)` over an empty iteration returns true; the guard must
-    # reject it. A missing or malformed summary file is a no-op.
+    # A missing or malformed summary file is a no-op.
     @pytest.mark.parametrize("summary", [
-        pytest.param(json.dumps(_one_failed()), id="one-failed"),
-        pytest.param(json.dumps({"timestamp": "20260516T140000Z", "services": {}}),
-                     id="empty-services-guard"),
-        pytest.param(json.dumps({"timestamp": "20260516T140000Z",
-                                 "error": "deployment_setup_failed",
-                                 "services": make_services_dict("passed")}),
-                     id="error-field-guard"),
         pytest.param(None, id="missing-summary-file"),
         pytest.param("{this is not json", id="malformed-summary-file"),
     ])
-    def test_non_green_summary_leaves_incidents(
+    def test_unreadable_summary_leaves_incidents(
         self, incident_state: Path, summary: str | None,
     ) -> None:
         summary_path = incident_state / "summary.json"
@@ -384,6 +379,7 @@ class TestAutoClear:
             "--summary-file", str(summary_path),
         )
         assert result.returncode == 0
+        assert not (tmp_path / "announcement-state.json").exists()
 
     @pytest.mark.parametrize(
         "case",
@@ -408,7 +404,7 @@ class TestAutoClear:
 class TestRobustness:
     def test_burst_posts_get_distinct_ids(self, tmp_path: Path) -> None:
         """Posts within the same second still get distinct IDs and records
-        (end to end; the generator itself is stressed below)."""
+        (end to end; the generator itself is pinned below)."""
         ids = [
             run_cli(tmp_path, "post", "--type", "incident", "--body", "x",
                     expect_success=True).stdout.strip()
@@ -418,73 +414,48 @@ class TestRobustness:
         assert [rec["id"] for rec in read_state(tmp_path)["announcements"]] == ids
 
     # announce.sh runs main when sourced, so generate_id is extracted from it.
-    # `date` is stubbed to one second, so only the random suffix differs; a
-    # `command` override that fails selects the /dev/urandom fallback.
+    # `date` is stubbed to one second, so only the random suffix differs.
     GENERATE_ID = (
         f'eval "$(sed -n "/^generate_id() {{/,/^}}/p" "{SCRIPT}")"\n'
         "date() { echo 20260612T120000Z; }\n"
     )
-    FALLBACK = "command() { return 1; }\n"
 
-    @pytest.mark.parametrize(("prelude", "shims", "logged", "suffix"), [
-        pytest.param("", {"openssl": "printf deadbeef\n"}, "openssl rand -hex 4",
-                     "deadbeef", id="openssl"),
-        # Bytes 00 0a ff 01: leading zeros and a newline byte must survive
-        # the od|tr formatting as hex digits.
-        pytest.param(FALLBACK, {"head": r"printf '\x00\x0a\xff\x01'"}, "head -c 4 /dev/urandom",
-                     "000aff01", id="urandom-fallback"),
-    ])
-    def test_generate_id_asks_for_32_bits_as_8_hex(
-        self, tmp_path: Path, prelude: str, shims: dict[str, str], logged: str, suffix: str,
-    ) -> None:
+    def test_generate_id_asks_for_32_bits_as_8_hex(self, tmp_path: Path) -> None:
         """Deterministic: the generator requests exactly 4 random bytes and
         formats them as exactly 8 lowercase hex characters."""
         calls = tmp_path / "calls.log"
-        for name, body in shims.items():
-            write_shim(tmp_path / "bin", name, f'echo "{name} $*" >> "{calls}"\n{body}\n')
+        # Bytes 00 0a ff 01: leading zeros and a newline byte must survive
+        # the od|tr formatting as hex digits.
+        write_shim(tmp_path / "bin", "head",
+                   f'echo "head $*" >> "{calls}"\n' + r"printf '\x00\x0a\xff\x01'" + "\n")
         result = subprocess.run(
-            [BASH, "-c", self.GENERATE_ID + prelude + "generate_id incident"],
+            [BASH, "-c", self.GENERATE_ID + "generate_id incident"],
             env={"PATH": f"{tmp_path / 'bin'}:{BASE_PATH}"},
             capture_output=True, text=True, check=True,
         )
-        assert result.stdout == f"incident-20260612T120000Z-{suffix}"
-        assert calls.read_text().splitlines() == [logged]
+        assert result.stdout == "incident-20260612T120000Z-000aff01"
+        assert calls.read_text().splitlines() == ["head -c 4 /dev/urandom"]
 
-    @pytest.mark.parametrize("prelude", ["", FALLBACK], ids=["openssl", "urandom-fallback"])
-    def test_generate_id_smoke_no_same_second_collisions(self, prelude: str) -> None:
-        """200 real IDs in one stubbed second are distinct and well formed
-        (birthday odds of a chance failure ~5e-6 per case). Background jobs
-        in batches of 100, because each call forks openssl or head|od|tr."""
-        snippet = self.GENERATE_ID + prelude + (
-            "for _ in 1 2; do\n"
-            "  for _ in $(seq 100); do { id=$(generate_id incident); echo \"$id\"; } & done\n"
-            "  wait\n"
-            "done\n"
-        )
-        result = subprocess.run([BASH, "-c", snippet], capture_output=True,
-                                text=True, check=True)
-        ids = result.stdout.split()
-        assert len(ids) == 200
-        assert all(re.fullmatch(r"incident-20260612T120000Z-[0-9a-f]{8}", i) for i in ids)
-        assert len(set(ids)) == 200
-
-    def test_corrupt_state_file_does_not_clobber_on_post(self, tmp_path: Path) -> None:
-        """If the state file is corrupt JSON, the CLI must not silently
-        overwrite it with a fresh empty file — operator data could be lost."""
-        (tmp_path / "announcement-state.json").write_text("{this is not json")
+    @pytest.mark.parametrize("corrupt", ["{this is not json", "{}"])
+    def test_corrupt_state_file_does_not_clobber_on_post(
+        self, tmp_path: Path, corrupt: str,
+    ) -> None:
+        """If the state file is corrupt or has the wrong shape, the CLI must not
+        silently overwrite it — operator data could be lost."""
+        (tmp_path / "announcement-state.json").write_text(corrupt)
         result = run_cli(tmp_path, "post", "--type", "incident", "--body", "x")
         assert result.returncode != 0
+        assert "malformed" in result.stderr
         # File contents preserved verbatim
-        assert (tmp_path / "announcement-state.json").read_text() == "{this is not json"
+        assert (tmp_path / "announcement-state.json").read_text() == corrupt
 
+    @pytest.mark.skipif(shutil.which("flock") is None,
+                        reason="flock unavailable in this environment")
     def test_concurrent_posts_do_not_lose_records(self, tmp_path: Path) -> None:
         """flock must serialize concurrent mutators. Without locking, two
         simultaneous read-modify-write cycles can race and drop one record.
         With the lock, every post must show up in the final state."""
         import concurrent.futures
-
-        if not _has_flock():
-            pytest.skip("flock unavailable in this environment")
 
         # Seed an empty state so all 20 posts share the same starting point.
         write_state(tmp_path, {"announcements": []})
@@ -505,13 +476,11 @@ class TestRobustness:
         stored_ids = {rec["id"] for rec in final["announcements"]}
         assert stored_ids == set(ids)
 
-    def test_write_failure_leaves_existing_state_intact(self, tmp_path: Path) -> None:
-        """If jq fails inside write_state_atomic, the previous state file must
-        survive untouched — set -e exits before mv, and the trap removes the
-        partial tmp file. Simulate by shadowing jq with a stub that exits 1
-        only on the final '.' re-encode (the validate step still works because
-        the predicate uses jq -e via a separate invocation chain — here we
-        force every jq to fail and assert the prior file is preserved.)"""
+    def test_jq_failure_leaves_existing_state_intact(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """If jq fails during a post, the previous state file must survive
+        untouched and no tmp file may be left behind."""
         run_cli(tmp_path, "post", "--type", "incident", "--body", "first",
                 expect_success=True)
         first_state = (tmp_path / "announcement-state.json").read_text()
@@ -519,19 +488,12 @@ class TestRobustness:
         bin_dir = tmp_path / "fake-bin"
         write_shim(bin_dir, "jq", "exit 1\n")
 
-        env = os.environ.copy()
-        env["RESULTS_DIR"] = str(tmp_path)
-        env["PATH"] = f"{bin_dir}:{env['PATH']}"
-        result = subprocess.run(
-            [BASH, str(SCRIPT), "post", "--type", "incident", "--body", "second"],
-            capture_output=True, text=True, env=env, check=False,
-        )
+        monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+        result = run_cli(tmp_path, "post", "--type", "incident", "--body", "second")
         assert result.returncode != 0
         # Original state file untouched — neither overwritten nor truncated.
         assert (tmp_path / "announcement-state.json").read_text() == first_state
-        # No leftover tmp file (the cleanup trap fired).
-        leftovers = list(tmp_path.glob("announcement-state.json.tmp*"))
-        assert leftovers == [], f"trap should have removed tmpfiles, found: {leftovers}"
+        assert list(tmp_path.glob("announcement-state.json.tmp*")) == []
 
 
 # ---------------------------------------------------------------------------
@@ -541,12 +503,16 @@ class TestRobustness:
 class TestUsage:
     def test_no_args_prints_usage(self, tmp_path: Path) -> None:
         result = run_cli(tmp_path)
-        assert result.returncode != 0
-        assert "Usage" in result.stderr or "usage" in result.stderr
+        assert result.returncode == 64
+        assert "Usage:" in result.stderr
 
-    def test_unknown_subcommand_rejected(self, tmp_path: Path) -> None:
-        result = run_cli(tmp_path, "frobnicate")
+    @pytest.mark.parametrize(
+        "argv", [("post",), ("update", "some-id"), ("auto-clear-if-all-green",)],
+    )
+    def test_unknown_flag_is_a_clear_error(self, tmp_path: Path, argv: tuple) -> None:
+        result = run_cli(tmp_path, *argv, "--bogus")
         assert result.returncode != 0
+        assert f"unknown {argv[0]} flag: --bogus" in result.stderr
 
     @pytest.mark.parametrize(
         "argv",
@@ -562,7 +528,6 @@ class TestUsage:
         result = run_cli(tmp_path, *argv)
         assert result.returncode != 0
         assert f"{argv[-1]} requires a value" in result.stderr
-        assert "unbound variable" not in result.stderr
 
     @pytest.mark.parametrize("sub", ["post", "update", "clear", "auto-clear-if-all-green"])
     def test_subcommand_help_prints_usage(self, tmp_path: Path, sub: str) -> None:

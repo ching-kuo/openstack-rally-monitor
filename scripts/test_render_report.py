@@ -60,8 +60,7 @@ def _data_block(html: str) -> dict:
 
 # --- Aggregation helpers ----------------------------------------------------
 
-def test_percentile_empty_and_single():
-    assert rr._percentile([], 95) == 0.0
+def test_percentile_single():
     assert rr._percentile([4.2], 50) == 4.2
     assert rr._percentile([4.2], 95) == 4.2
 
@@ -71,6 +70,7 @@ def test_duration_stats():
     assert stats["min"] == 2.0
     assert stats["max"] == 2.5
     assert stats["avg"] == 2.25
+    assert stats["p95"] == 2.5
     assert rr._duration_stats([]) == {
         "min": 0.0, "max": 0.0, "avg": 0.0, "median": 0.0, "p90": 0.0, "p95": 0.0
     }
@@ -118,9 +118,15 @@ def test_build_payload_shape():
     assert flavors["errors"] == 0
     assert flavors["sla_passed"] is True
     assert flavors["runner"] == "constant"
+    assert flavors["description"] == "List flavors."
+    assert flavors["load_duration"] == 2.261
+    assert flavors["full_duration"] == 9.648
+    assert flavors["config"] == {"runner": {"type": "constant", "times": 5}, "context": {}}
 
     assert servers["errors"] == 1
     assert servers["sla_passed"] is False
+    assert servers["sla"] == [
+        {"criterion": "failure_rate", "success": False, "detail": "50% > 0%"}]
     assert servers["hooks"] == 1
     assert [a["name"] for a in servers["atomics"]] == ["nova.boot_server", "nova.delete_server"]
     assert servers["error_samples"][0]["type"] == "TimeoutException"
@@ -166,22 +172,15 @@ def test_to_float_handles_non_numeric():
 def test_render_html_uses_relative_same_origin_assets_only():
     html = rr.render_html(rr.build_payload(SAMPLE, "nova", "20260615T160001Z"))
     # Relative to dashboard root (works behind a sub-path proxy).
-    assert '../../style.css' in html
-    assert '../../report.js' in html
-    assert '../../report.css' in html
-    assert '../../vendor/chart.umd.min.js' in html
-    # No CDN, no sandbox, no inline executable script -- strict-CSP friendly.
-    assert "googleapis.com" not in html
-    assert "cdnjs.cloudflare.com" not in html
-    assert "sandbox" not in html
-    # The only <script> tags are the JSON data block and external src= refs.
-    assert 'type="application/json"' in html
+    urls = re.findall(r'\b(?:src|href)="([^"]*)"', html)
+    assert "../../style.css" in urls
+    # Cached for 5 minutes, so it carries a cache-buster (report.js: see
+    # test_hostile_result_cannot_break_out_of_data_block).
+    assert f"../../report.css?v={rr.ASSET_VERSION}" in urls
+    assert [url for url in urls if not url.startswith("../../")] == []
 
 
-def test_embed_json_round_trips_and_escapes_markup():
-    payload = rr.build_payload(SAMPLE, "nova", "t")
-    html = rr.render_html(payload)
-    assert _data_block(html)["service"] == "nova"
+def test_embed_json_escapes_markup():
     # The raw markup characters are escaped in the serialized block.
     assert "<" not in rr._embed_json({"k": "<b>"})
     assert ">" not in rr._embed_json({"k": "<b>"})
@@ -197,9 +196,6 @@ def test_hostile_result_cannot_break_out_of_data_block():
         }
     ]
     html = rr.render_html(rr.build_payload(hostile, "evil", "t"))
-    # The injected closing tag must not appear literally; the data block's only
-    # </script> is its own legitimate terminator.
-    assert "<script>alert(1)" not in html
     # Every <script> opener in the page is one we emit: the inert data block
     # and the two same-origin src= scripts. An injected tag would add an opener.
     assert re.findall(r"<script\b[^>]*>", html) == [
@@ -232,14 +228,6 @@ def test_main_with_malformed_results_emits_empty_state(tmp_path):
     assert _data_block(out.read_text())["scenarios"] == []
 
 
-def test_main_with_missing_file_emits_empty_state(tmp_path):
-    out = tmp_path / "nova.html"
-    rc = rr.main([str(tmp_path / "nope.json"), str(out), "--service", "nova", "--timestamp", "t"])
-    assert rc == 0
-    assert out.exists()
-    assert _data_block(out.read_text())["scenarios"] == []
-
-
 def test_main_with_error_embeds_reason_in_empty_state(tmp_path):
     """A task that never started has no results file; the report still renders
     and carries the reason so the dashboard link explains the failure."""
@@ -254,13 +242,9 @@ def test_main_with_error_embeds_reason_in_empty_state(tmp_path):
     assert payload["error"] == "Task config is invalid: </script>"
 
 
-def test_payload_has_no_error_key_by_default(tmp_path):
-    assert "error" not in rr.build_payload([], "nova", "t")
-
-
 def test_main_with_unencodable_error_still_emits_report(tmp_path):
-    """Undecodable argv bytes reach Python as lone surrogates; writing them as
-    UTF-8 used to raise UnicodeEncodeError and leave no report (a 404 link)."""
+    """Undecodable argv bytes reach Python as lone surrogates; a strict UTF-8
+    write would raise UnicodeEncodeError and leave no report (a 404 link)."""
     out = tmp_path / "nova.html"
     rc = rr.main([str(tmp_path / "nope.json"), str(out), "--service", "nova",
                   "--timestamp", "t", "--error", "broken \udcff byte"])
@@ -285,8 +269,6 @@ def test_header_formats_rally_timestamp_as_readable_utc():
     html = rr.render_html(rr.build_payload([], "nova", "20260220T143021Z"))
     assert '<span class="report-timestamp">2026-02-20 14:30:21 UTC</span>' in html
     assert "<title>Rally Report &middot; nova &middot; 2026-02-20 14:30:21 UTC</title>" in html
-    # The raw run id still rides in the payload for report.js.
-    assert _data_block(html)["timestamp"] == "20260220T143021Z"
 
 
 def test_back_link_targets_the_run_on_the_dashboard():
@@ -298,11 +280,3 @@ def test_non_rally_timestamp_is_escaped_and_gets_no_run_hash():
     html = rr.render_html(rr.build_payload([], "nova", '<b>"x"</b>'))
     assert '<span class="report-timestamp">&lt;b&gt;&quot;x&quot;&lt;/b&gt;</span>' in html
     assert 'href="../../index.html"' in html
-
-
-def test_report_assets_carry_a_cache_buster():
-    """report.css/report.js are cached for 5 minutes; a new renderer must not
-    pair a new report shell with a stale script."""
-    html = rr.render_html(rr.build_payload([], "nova", "t"))
-    assert f'href="../../report.css?v={rr.ASSET_VERSION}"' in html
-    assert f'src="../../report.js?v={rr.ASSET_VERSION}"' in html

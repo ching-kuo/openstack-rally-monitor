@@ -9,13 +9,9 @@ project that appears while the task runs into the RGW provenance ledger
 wrong ledger line can destroy data. Every doubt therefore resolves to "do not
 record".
 
-It replaces a bash loop that spawned ``openstack project list`` every ~5 s for
-the whole task: each spawn started a fresh interpreter and issued a fresh
-Keystone token before an admin all-project list. Here ONE openstacksdk
-Connection (one token, refreshed by keystoneauth only when it expires) serves
-the snapshot and every poll. The poll cadence is unchanged on purpose: Rally
-contexts can create and delete a project within seconds, so a longer interval
-would miss short-lived contexts.
+ONE openstacksdk Connection (one token, refreshed by keystoneauth only when it
+expires) serves the snapshot and every poll. Do not lengthen the 5 s poll
+interval: Rally contexts can create and delete a project within seconds.
 
 Semantics:
   1. Snapshot the c_rally_* projects that exist BEFORE the task starts; they
@@ -44,12 +40,15 @@ Testability: :class:`Tracker` and :func:`run` take a connection-like object
 functions; the real Connection is built lazily so the module imports without
 openstacksdk.
 """
+from __future__ import annotations
+
 import argparse
 import os
 import re
 import signal
 import sys
 import time
+from collections.abc import Callable
 from datetime import datetime, timezone
 
 from keystone_projects import PRINTABLE_ID_RE, build_connection, list_projects
@@ -111,21 +110,20 @@ class Tracker:
         self.now_fn = now_fn or _utc_now_iso
         self.seen = set()
 
-    def snapshot(self, attempts: int = SNAPSHOT_ATTEMPTS,
-                 delay: float = SNAPSHOT_RETRY_DELAY_SECONDS, sleep_fn=None) -> bool:
+    def snapshot(self, sleep_fn: Callable[[float], None] | None = None) -> bool:
         """Seed the seen-set; False when every attempt failed."""
         sleep_fn = sleep_fn or time.sleep
-        for attempt in range(1, attempts + 1):
+        for attempt in range(1, SNAPSHOT_ATTEMPTS + 1):
             try:
                 self.seen.update(list_context_project_ids(self.conn))
                 return True
             except Exception as exc:  # noqa: BLE001 - any SDK/auth/truncation error
                 self.log(
                     f"  {self.service}: WARNING - pre-run Rally project snapshot "
-                    f"failed (attempt {attempt}/{attempts}): {exc}"
+                    f"failed (attempt {attempt}/{SNAPSHOT_ATTEMPTS}): {exc}"
                 )
-                if attempt < attempts:
-                    sleep_fn(delay * attempt)
+                if attempt < SNAPSHOT_ATTEMPTS:
+                    sleep_fn(SNAPSHOT_RETRY_DELAY_SECONDS * attempt)
         return False
 
     def poll(self) -> bool:
@@ -201,7 +199,6 @@ def main(argv=None) -> int:
     parser.add_argument("--ledger", required=True)
     parser.add_argument("--ready-file", required=True)
     parser.add_argument("--run-log", default="")
-    parser.add_argument("--interval", type=float, default=DEFAULT_INTERVAL_SECONDS)
     args = parser.parse_args(argv)
 
     log = make_logger(args.run_log)
@@ -230,7 +227,7 @@ def main(argv=None) -> int:
     _signal_ready(args.ready_file)
     if tracker is None:
         return 1
-    run(tracker, lambda: stop["requested"], args.interval, lambda: os.getppid() == parent)
+    run(tracker, lambda: stop["requested"], DEFAULT_INTERVAL_SECONDS, lambda: os.getppid() == parent)
     return 0
 
 

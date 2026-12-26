@@ -10,18 +10,14 @@ from __future__ import annotations
 import json
 import re
 import subprocess
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
-import rally_project_tracker as tracker_mod  # noqa: E402
-from shell_testlib import BASE_PATH, BASH, write_shim  # noqa: E402
+import rally_project_tracker as tracker_mod
+from shell_testlib import BASH, TIMESTAMP, fake_rally, run_harness
 
 SCRIPTS = Path(__file__).resolve().parent
-TIMESTAMP = "20260612T120000Z"
-# Same shape the bash tracker wrote: "<UTC ts> <project_id> <service>".
+# "<UTC ts> <project_id> <service>".
 LEDGER_LINE = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ (\S+) (\S+)$")
 
 
@@ -134,8 +130,7 @@ def test_run_warns_once_and_final_poll_records_late_project(tmp_path: Path) -> N
 
 
 def test_short_lived_project_seen_mid_task_is_recorded(tmp_path: Path) -> None:
-    # A context project that exists only between two polls must still land
-    # in the ledger -- the reason the cadence was not lengthened.
+    # A context project that only one poll sees must still land in the ledger.
     conn = FakeConn([], [], [("blip", "c_rally_blip")], [], [])
     t, ledger = make_tracker(conn, tmp_path, [])
     t.snapshot()
@@ -197,46 +192,16 @@ def connect(**kwargs):
 '''
 
 
-def run_service(tmp_path: Path, rally_start_body: str, with_sdk: bool = True,
-                sdk_source: str | None = None):
+def run_service(tmp_path: Path, rally_start_body: str, sdk_source: str = FAKE_OPENSTACK):
     projects = tmp_path / "projects.json"
     projects.write_text(json.dumps([{"id": "pre", "name": "c_rally_pre"}]))
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    write_shim(bin_dir, "rally", f"""
-case "$1 $2" in
-  "task start") {rally_start_body} ;;
-  *) exit 0 ;;
-esac
-""")
-    config = tmp_path / "config"
-    (config / "scenarios").mkdir(parents=True)
-    (config / "scenarios" / "nova.yaml").write_text("---\n")
-    run_dir = tmp_path / TIMESTAMP
-    run_dir.mkdir()
-    (run_dir / "run.log").touch()
-    env = {
-        "PATH": f"{bin_dir}:{BASE_PATH}",
-        "RESULTS_DIR": str(tmp_path),
-        "RALLY_CONFIG_DIR": str(config),
-        "FAKE_PROJECTS_FILE": str(projects),
-    }
-    # Without the SDK, a package that fails to import stands in for it, so
-    # the test does not depend on what the system python3 has installed.
+    bin_dir, env = fake_rally(tmp_path, rally_start_body)
+    env["FAKE_PROJECTS_FILE"] = str(projects)
     sdk = tmp_path / "sdk" / "openstack"
     sdk.mkdir(parents=True)
-    if sdk_source is None:
-        sdk_source = FAKE_OPENSTACK if with_sdk else 'raise ImportError("no openstacksdk")\n'
     (sdk / "__init__.py").write_text(sdk_source)
     env["PYTHONPATH"] = str(sdk.parent)
-    overrides = (
-        f'RUN_DIR="{run_dir}"; TIMESTAMP="{TIMESTAMP}"; RUN_LOG="{run_dir / "run.log"}"; '
-    )
-    result = subprocess.run(
-        [BASH, "-c", f'source "{SCRIPTS / "run_tests.sh"}" && {overrides} '
-                     f'run_service_tests nova "$RUN_DIR/task_args.json"'],
-        env=env, capture_output=True, text=True, check=False, timeout=60,
-    )
+    result = run_harness(tmp_path, 'run_service_tests nova "$RUN_DIR/task_args.json"', env, bin_dir)
     return result, tmp_path / "rally_project_ids.log"
 
 
@@ -267,7 +232,10 @@ def test_run_service_tests_records_task_projects_only(tmp_path: Path) -> None:
 
 
 def test_run_service_tests_survives_missing_sdk(tmp_path: Path) -> None:
-    result, ledger = run_service(tmp_path, 'echo "Task aborted"; exit 1', with_sdk=False)
+    # A package that fails to import stands in for a missing SDK, so the test
+    # does not depend on what the system python3 has installed.
+    result, ledger = run_service(tmp_path, 'echo "Task aborted"; exit 1',
+                                 sdk_source='raise ImportError("no openstacksdk")\n')
     assert result.returncode == 0, result.stderr
     assert "provenance tracker could not connect" in result.stdout
     assert not ledger.exists()
@@ -303,21 +271,10 @@ def test_tracker_dying_before_ready_is_logged_with_exit_code(tmp_path: Path) -> 
     assert not ledger.exists()
 
 
-def _shell(tmp_path: Path, body: str) -> subprocess.CompletedProcess:
-    run_dir = tmp_path / TIMESTAMP
-    run_dir.mkdir(exist_ok=True)
-    (run_dir / "run.log").touch()
-    return subprocess.run(
-        [BASH, "-c", f'source "{SCRIPTS / "run_tests.sh"}" && RUN_LOG="{run_dir / "run.log"}"; {body}'],
-        env={"PATH": BASE_PATH, "RESULTS_DIR": str(tmp_path)},
-        capture_output=True, text=True, check=False, timeout=30,
-    )
-
-
 def test_stop_never_signals_a_pid_that_is_not_our_running_child(tmp_path: Path) -> None:
     """After the tracker exited, its PID may be recycled: stop must not
     signal it. _tracker_running consults bash's job table, not kill -0."""
-    result = _shell(tmp_path, """
+    result = run_harness(tmp_path, """
         kill() { echo "KILL $*"; }
         command sleep 0.1 & TRACKER_PID=$!
         command sleep 0.5          # the child exits and bash reaps it
@@ -326,7 +283,7 @@ def test_stop_never_signals_a_pid_that_is_not_our_running_child(tmp_path: Path) 
         TRACKER_PID=1              # e.g. a recycled PID we never started
         _tracker_running && echo RUNNING || echo NOT-RUNNING
         stop_project_tracker
-    """)
+    """, timeout=30)
     assert result.returncode == 0, result.stderr
     assert "KILL" not in result.stdout
     assert "PID=[]" in result.stdout
@@ -334,12 +291,12 @@ def test_stop_never_signals_a_pid_that_is_not_our_running_child(tmp_path: Path) 
 
 
 def test_stop_terminates_a_running_tracker_and_clears_its_pid(tmp_path: Path) -> None:
-    result = _shell(tmp_path, """
+    result = run_harness(tmp_path, """
         command sleep 30 & TRACKER_PID=$!
         stop_project_tracker
         echo "PID=[${TRACKER_PID}]"
         _tracker_running && echo RUNNING || echo NOT-RUNNING
-    """)
+    """, timeout=30)
     assert result.returncode == 0, result.stderr
     assert "PID=[]" in result.stdout and "NOT-RUNNING" in result.stdout
 

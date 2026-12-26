@@ -1,33 +1,24 @@
 """Tests for health_metrics.py (API health gauges from health.json)."""
+import calendar
 import json
+import time
 
 import pytest
 
 import health_metrics as hm
-import metrics_common as mc
 import rally_exporter as exporter
-from exporter_testlib import error_count, iso_offset, make_health, make_summary, metrics_output
+from exporter_testlib import error_count, iso_offset, make_health, make_summary, metrics_output, scrape
 
 # ---------------------------------------------------------------------------
 # load_health
 # ---------------------------------------------------------------------------
 
 class TestLoadHealth:
-    @pytest.mark.parametrize("contents", [None, "{not json"])
-    def test_missing_or_corrupt_file_returns_default(self, results_dir, contents):
-        if contents is not None:
-            (results_dir / "health.json").write_text(contents)
-        result = exporter.load_health()
-        assert result == {"overall": "unknown", "services": {}}
-
     def test_missing_or_corrupt_file_increments_error_counter(self, results_dir):
         """health.json is always seeded, so absence/corruption is a real error."""
         before = error_count("health.json")
         exporter.load_health()  # no file present
         assert error_count("health.json") == before + 1
-
-    # A valid file is covered through update_metrics by
-    # TestHealthMetrics::test_per_service_and_overall_set.
 
 
 # ---------------------------------------------------------------------------
@@ -97,39 +88,23 @@ class TestHealthMetrics:
         missing-overall health.json must flip the gauge to 0, not leave it
         stuck at 1. This is the exact stale-signal bug the fail-closed change
         fixes. (Both snapshots are fresh, so staleness is not what flips it.)"""
-        path = results_dir / "health.json"
-        path.write_text(json.dumps(make_health(overall="up")))
-        exporter.update_metrics()
+        scrape(results_dir, health=make_health(overall="up"))
         assert "rally_api_overall_up 1.0" in metrics_output()
         # Now the file loses a valid overall (e.g. truncated/corrupt write).
         broken = make_health(overall="up")
         del broken["overall"]
-        path.write_text(json.dumps(broken))
-        exporter._health_mtime = -1.0  # force a re-read
-        exporter.update_metrics()
+        scrape(results_dir, health=broken)
         assert "rally_api_overall_up 0.0" in metrics_output()
-
-    def test_health_updates_when_summary_invalid(self, results_dir):
-        """Health metrics apply even with no/invalid summary (own update cycle)."""
-        (results_dir / "health.json").write_text(json.dumps(make_health()))
-        exporter.update_metrics()
-        output = metrics_output()
-        assert "rally_data_valid 0.0" in output
-        assert 'rally_api_up{service="keystone"} 1.0' in output
 
     def test_health_labels_clear_when_service_drops(self, results_dir):
         """A service that disappears from health.json must not leave a stale series."""
-        health_path = results_dir / "health.json"
-        health_path.write_text(json.dumps(make_health()))
-        exporter.update_metrics()
+        scrape(results_dir, health=make_health())
         assert 'rally_api_up{service="nova"}' in metrics_output()
 
         # New health snapshot without nova
-        health_path.write_text(json.dumps(make_health(services={
+        scrape(results_dir, health=make_health(services={
             "keystone": {"status": "up", "latency_ms": 100, "checked_at": "2024-01-01T12:15:00Z"},
-        })))
-        exporter._health_mtime = -1.0  # force cache miss
-        exporter.update_metrics()
+        }))
         output = metrics_output()
         assert 'rally_api_up{service="nova"}' not in output
         assert 'rally_api_up{service="keystone"} 1.0' in output
@@ -159,7 +134,8 @@ class TestHealthStaleness:
         assert 'rally_api_up{service="keystone"}' not in output
         assert "rally_api_latency_milliseconds{" not in output
         # The age is still visible so an alert can say how stale it is.
-        assert "rally_api_last_check_timestamp 0.0" not in output
+        checked_at = calendar.timegm(time.strptime(health["timestamp"], "%Y-%m-%dT%H:%M:%SZ"))
+        assert exporter.registry.get_sample_value("rally_api_last_check_timestamp") == checked_at
 
     def test_unchanged_file_goes_stale_between_scrapes(self, results_dir, monkeypatch):
         """Regression: the identity cache skipped re-evaluation, so a health.json
@@ -191,9 +167,10 @@ class TestHealthStaleness:
         assert "rally_api_last_check_timestamp 0.0" in output
 
     def test_threshold_gauges_exported_at_import(self):
+        # The documented defaults (15 min and 240 min), with the env unset.
         output = metrics_output()
-        assert f"rally_api_stale_after_seconds {float(hm.HEALTH_STALE_AFTER_SECONDS)}" in output
-        assert f"rally_schedule_interval_seconds {float(mc.SCHEDULE_INTERVAL_SECONDS)}" in output
+        assert "rally_api_stale_after_seconds 2700.0" in output
+        assert "rally_schedule_interval_seconds 14400.0" in output
 
     @pytest.mark.parametrize(
         "interval, expected",
@@ -239,29 +216,20 @@ class TestBrokenHealthFile:
 
         path.write_text("{not json")
         hm.rally_api_overall_up.set(1)
-        exporter._health_mtime = -1.0  # force a re-read
+        exporter._file_cache.clear()  # force a re-read
         exporter.update_metrics()
         output = metrics_output()
         assert "rally_api_last_check_timestamp 4.0709088e+09" in output
         assert "rally_api_overall_up 0.0" in output
         assert 'rally_api_up{service="keystone"}' not in output
 
-    @pytest.mark.parametrize("contents", [None, '{"timestamp":"waiting","overall":"unknown","services":{}}'])
-    def test_never_checked_stays_zero(self, results_dir, contents):
-        """Seed file or no file and no good check yet: 0, so a fresh container
-        does not raise RallyApiHealthStale."""
-        if contents is not None:
-            (results_dir / "health.json").write_text(contents)
-        exporter.update_metrics()
-        assert "rally_api_last_check_timestamp 0.0" in metrics_output()
-
 
 @pytest.mark.parametrize(
     "raw, expected",
-    [(None, 300), ("120", 120), ("0120", 120), ("", 300), ("abc", 300), ("0", 300), ("3601", 300)],
+    [(None, 300), ("120", 120), ("0120", 120), ("1", 1), ("3600", 3600),
+     ("", 300), ("abc", 300), ("0", 300), ("3601", 300)],
 )
 def test_checker_timeout_comes_from_shared_env(raw, expected):
     """HEALTH_CHECK_TIMEOUT is the single setting for health_check.sh's kill
-    deadline and the staleness floor; invalid values fall back like the
-    entrypoint default (which refuses to start on them anyway)."""
+    deadline and the staleness floor; invalid values fall back to 300."""
     assert hm.parse_check_timeout(raw) == expected

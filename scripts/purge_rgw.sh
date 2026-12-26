@@ -2,8 +2,7 @@
 # ==============================================================================
 # RadosGW phases of purge_orphans.sh (source-only)
 # ==============================================================================
-# Split out of purge_orphans.sh to keep it under the file-size limit; it runs
-# in purge_orphans.sh's shell and uses its globals (log, FORCE,
+# Runs in purge_orphans.sh's shell and uses its globals (log, FORCE,
 # MAX_DELETE_THRESHOLD, TOTAL_*, _SNAP_RGW_*, _RGW_*), plus rgw_helpers.sh.
 #
 #   purge_rgw         Phase 1: classify orphaned RGW users into the snapshot.

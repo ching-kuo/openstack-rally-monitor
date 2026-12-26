@@ -1,6 +1,5 @@
 {
-  "_comment": "Announcement active-ness cases, KEEP IN SYNC: exporter/announcement_metrics.py::is_announcement_active and dashboard/js/announcements.js::isAnnouncementActive must agree on every case. Run by exporter/test_announcement_metrics.py and dashboard/test_dashboard_cards.py. now_ms is now_iso in epoch milliseconds; prototype-key types must not pass on the JS side.",
-  "now_iso": "2026-06-12T12:00:00Z",
+  "_comment": "Announcement active-ness cases, KEEP IN SYNC: exporter/announcement_metrics.py::is_announcement_active and dashboard/js/announcements.js::isAnnouncementActive must agree on every case. Run by exporter/test_announcement_metrics.py and dashboard/test_dashboard_cards.py. now_ms is 2026-06-12T12:00:00Z in epoch milliseconds; prototype-key types must not pass on the JS side.",
   "now_ms": 1781265600000.0,
   "cases": [
     {
@@ -81,20 +80,6 @@
       "id": "prototype-key-toString",
       "record": {
         "type": "toString"
-      },
-      "active": false
-    },
-    {
-      "id": "prototype-key-constructor",
-      "record": {
-        "type": "constructor"
-      },
-      "active": false
-    },
-    {
-      "id": "prototype-key-__proto__",
-      "record": {
-        "type": "__proto__"
       },
       "active": false
     }

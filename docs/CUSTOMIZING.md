@@ -109,5 +109,3 @@ Supplying `logo.svg` or `favicon.svg` replaces the default brand assets independ
 ## What Does Not Reskin
 
 Some decorative details are intentionally internal: status-chip alpha backgrounds such as `rgba(16, 185, 129, 0.12)`, glow shadows such as `rgba(99, 102, 241, 0.3)`, glass borders and scrollbar overlays, and the default SVG logo gradient. SVG files loaded through `<img>` do not inherit page CSS variables, so provide your own `logo.svg` to recolor the brand mark.
-
-Out of scope for this version: a theme picker, multiple shipped presets, page title/header text overrides, environment banners, light-theme generation, and hot reload.

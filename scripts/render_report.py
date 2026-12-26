@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
 """Render a self-contained, dashboard-themed HTML report for one Rally service.
 
-Replaces ``rally task report`` (which produces a light-theme AngularJS page that
-pulls AngularJS/d3/nvd3 from public CDNs and breaks when those scripts cannot
-load). This renderer instead:
+This renderer:
 
   * reads the ``rally task results`` JSON we already persist as
     ``<RUN_DIR>/<service>.json`` (the "old-json-results" exporter shape: a list
@@ -15,16 +13,15 @@ load). This renderer instead:
     theme cascade plus ``report.css`` / ``report.js`` / vendored Chart.js by
     RELATIVE path (``../../`` -> dashboard root via the /dashboard/runs symlink).
 
-Because every asset is same-origin and there is zero inline executable script,
-the report is served under the dashboard's STRICT Content-Security-Policy -- no
-``'unsafe-inline'`` script, no CDN origins, no ``sandbox`` carve-out. It also
-renders with no network access at all (air-gapped friendly).
+Keep every asset same-origin and add no inline executable script: the report is
+served under the dashboard's one strict Content-Security-Policy.
 
 Usage:
     render_report.py <results.json> <output.html> --service <name> --timestamp <ts>
 
-Exit status is always 0 on a best-effort basis: a malformed/empty results file
-still yields a valid (empty-state) report so the dashboard link never 404s.
+Exit status is 0 for any results file (a malformed/empty one still yields a valid
+empty-state report so the dashboard link never 404s) and 1 when the output
+cannot be written.
 """
 from __future__ import annotations
 
@@ -57,13 +54,14 @@ def _as_dict(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def _as_list(value: Any) -> list[Any]:
+    """Return value if it is a list, else [] (see _as_dict)."""
+    return value if isinstance(value, list) else []
+
+
 def _percentile(sorted_values: list[float], pct: float) -> float:
-    """Nearest-rank percentile over an already-sorted list (empty -> 0.0)."""
-    if not sorted_values:
-        return 0.0
-    rank = math.ceil(pct / 100.0 * len(sorted_values))
-    idx = min(max(rank, 1), len(sorted_values)) - 1
-    return sorted_values[idx]
+    """Nearest-rank percentile (0 < pct <= 100) over a non-empty sorted list."""
+    return sorted_values[math.ceil(pct / 100.0 * len(sorted_values)) - 1]
 
 
 def _duration_stats(durations: list[float]) -> dict[str, float]:
@@ -88,30 +86,20 @@ def _atomic_breakdown(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
     Rally's old-json-results atomic_actions is an ordered ``{name: duration}``
     map per iteration. We preserve first-seen order and report count/avg/min/max.
     """
-    order: list[str] = []
     buckets: dict[str, list[float]] = {}
     for item in results:
-        actions = item.get("atomic_actions") or {}
-        if not isinstance(actions, dict):
-            continue
-        for name, dur in actions.items():
-            if name not in buckets:
-                buckets[name] = []
-                order.append(name)
-            buckets[name].append(_to_float(dur))
-    breakdown = []
-    for name in order:
-        vals = buckets[name]
-        breakdown.append(
-            {
-                "name": name,
-                "count": len(vals),
-                "avg": sum(vals) / len(vals) if vals else 0.0,
-                "min": min(vals) if vals else 0.0,
-                "max": max(vals) if vals else 0.0,
-            }
-        )
-    return breakdown
+        for name, dur in _as_dict(item.get("atomic_actions")).items():
+            buckets.setdefault(name, []).append(_to_float(dur))
+    return [
+        {
+            "name": name,
+            "count": len(vals),
+            "avg": sum(vals) / len(vals),
+            "min": min(vals),
+            "max": max(vals),
+        }
+        for name, vals in buckets.items()
+    ]
 
 
 def _error_samples(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -122,14 +110,10 @@ def _error_samples(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
     errors are keyed by (type, message) and counted.
     """
     seen: dict[tuple[str, str], dict[str, Any]] = {}
-    order: list[tuple[str, str]] = []
     for item in results:
-        err = item.get("error") or []
+        err = item.get("error")
         if not isinstance(err, list) or not err:
             continue
-        # err is a non-empty list here; index 0 always exists. A Rally iteration
-        # error is [type, message, traceback], but older/edge shapes carry fewer
-        # elements, so message/traceback are read defensively with index 1/2.
         etype = str(err[0])
         message = str(err[1]) if len(err) > 1 else etype
         traceback = str(err[2]) if len(err) > 2 else ""
@@ -137,9 +121,8 @@ def _error_samples(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if key not in seen:
             sample = {"type": etype, "message": message, "traceback": traceback, "count": 0}
             seen[key] = sample
-            order.append(key)
         seen[key]["count"] += 1
-    return [seen[k] for k in order]
+    return list(seen.values())
 
 
 def _scenario_payload(workload: dict[str, Any]) -> dict[str, Any]:
@@ -147,29 +130,16 @@ def _scenario_payload(workload: dict[str, Any]) -> dict[str, Any]:
     key = _as_dict(workload.get("key"))
     name = str(key.get("name") or "unknown")
     cls, _, method = name.partition(".")
-    results = workload.get("result")
-    if not isinstance(results, list):
-        results = []
+    results = _as_list(workload.get("result"))
+    result_dicts = [r for r in results if isinstance(r, dict)]
+    durations = [_to_float(r.get("duration")) for r in result_dicts]
+    error_samples = _error_samples(result_dicts)
 
-    durations = [_to_float(r.get("duration")) for r in results if isinstance(r, dict)]
-    error_count = sum(
-        1
-        for r in results
-        if isinstance(r, dict) and isinstance(r.get("error"), list) and r.get("error")
-    )
-
-    sla = workload.get("sla")
-    if not isinstance(sla, list):
-        sla = []
-    sla_dicts = [s for s in sla if isinstance(s, dict)]
-    sla_passed = all(bool(s.get("success")) for s in sla_dicts) if sla_dicts else True
+    sla_dicts = [s for s in _as_list(workload.get("sla")) if isinstance(s, dict)]
 
     kw = _as_dict(key.get("kw"))
     runner = _as_dict(kw.get("runner"))
     runner_type = str(runner.get("type") or "unknown")
-
-    hooks = workload.get("hooks")
-    hook_count = len(hooks) if isinstance(hooks, list) else 0
 
     return {
         "name": name,
@@ -180,9 +150,9 @@ def _scenario_payload(workload: dict[str, Any]) -> dict[str, Any]:
         "full_duration": _to_float(workload.get("full_duration")),
         "iterations": len(results),
         "runner": runner_type,
-        "errors": error_count,
-        "hooks": hook_count,
-        "sla_passed": sla_passed,
+        "errors": sum(s["count"] for s in error_samples),
+        "hooks": len(_as_list(workload.get("hooks"))),
+        "sla_passed": all(s.get("success") for s in sla_dicts),
         "sla": [
             {
                 "criterion": str(s.get("criterion") or ""),
@@ -193,8 +163,8 @@ def _scenario_payload(workload: dict[str, Any]) -> dict[str, Any]:
         ],
         "duration_stats": _duration_stats(durations),
         "durations": durations,
-        "atomics": _atomic_breakdown([r for r in results if isinstance(r, dict)]),
-        "error_samples": _error_samples([r for r in results if isinstance(r, dict)]),
+        "atomics": _atomic_breakdown(result_dicts),
+        "error_samples": error_samples,
         "config": kw,
     }
 
@@ -208,10 +178,7 @@ def build_payload(
     writes) and ``error`` (its detail, e.g. the task-log tail) describe a
     service-level failure; report.js shows them on the overview.
     """
-    workloads = raw if isinstance(raw, list) else []
-    scenarios = [
-        _scenario_payload(w) for w in workloads if isinstance(w, dict)
-    ]
+    scenarios = [_scenario_payload(w) for w in _as_list(raw) if isinstance(w, dict)]
     payload: dict[str, Any] = {"service": service, "timestamp": timestamp, "scenarios": scenarios}
     if error_code:
         payload["error_code"] = error_code
@@ -239,7 +206,7 @@ def _embed_json(data: dict[str, Any]) -> str:
 # Cache-buster for report.css/report.js (served with max-age=300), same
 # date-plus-letter scheme as index.html's ?v= strings. Bump it whenever either
 # file changes so a fresh report shell never pairs with a stale script.
-ASSET_VERSION = "20261026c"
+ASSET_VERSION = "20261226b"
 
 # Compact rally run timestamp (also the run-directory name); KEEP IN SYNC with
 # serve.py RUN_REPORT_RE, dashboard/js/status.js RUN_TIMESTAMP_RE and backfill_reports.sh TS_RE.
@@ -255,8 +222,8 @@ def render_html(payload: dict[str, Any]) -> str:
     proxy (no absolute ``/style.css`` assumption) and matches index.html's own
     relative-path convention.
     """
-    service = html.escape(str(payload.get("service") or ""))
-    raw_ts = str(payload.get("timestamp") or "")
+    service = html.escape(payload["service"])
+    raw_ts = payload["timestamp"]
     back_href = "../../index.html"
     m = _RUN_TS_RE.fullmatch(raw_ts)
     if m:
@@ -323,7 +290,6 @@ def main(argv: list[str] | None = None) -> int:
         # empty-state report so the dashboard "Full Rally report" link still
         # resolves instead of 404ing.
         print(f"render_report: could not parse {args.results}: {exc}", file=sys.stderr)
-        raw = []
 
     try:
         output = render_html(build_payload(raw, args.service, args.timestamp, args.error, args.error_code))

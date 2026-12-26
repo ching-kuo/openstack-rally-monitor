@@ -47,8 +47,8 @@ export function formatTimestamp(ts) {
   });
 }
 
-// Short chart axis label. toLocaleString().substring(0, 16) used to cut the
-// AM/PM marker off 12-hour locales.
+// Short chart axis label. Never truncate the string: 12-hour locales end it
+// with the AM/PM marker.
 export function formatChartLabel(ts) {
   const ms = parseTimestampMs(ts);
   if (!Number.isFinite(ms)) return String(ts ?? "");
@@ -63,10 +63,9 @@ export function formatChartLabel(ts) {
 // The viewer's short time-zone name, e.g. "GMT+1" or "PST", for chart axes
 // whose tick labels are too short to carry it.
 export function localZoneName() {
-  const part = new Intl.DateTimeFormat([], { timeZoneName: "short" })
+  return new Intl.DateTimeFormat([], { timeZoneName: "short" })
     .formatToParts(new Date())
-    .find((p) => p.type === "timeZoneName");
-  return part ? part.value : "local";
+    .find((p) => p.type === "timeZoneName").value;
 }
 
 // Local wall-clock time, e.g. "14:05 GMT+1", for "showing data from ...".
@@ -91,9 +90,14 @@ export function formatAge(ms, nowMs) {
 }
 
 // "a, b, c +2": at most `max` names, then a count of the rest.
-export function summarizeNames(names, max = 3) {
+export function summarizeNames(names, max) {
   const shown = names.slice(0, max).join(", ");
   return names.length > max ? `${shown} +${names.length - max}` : shown;
+}
+
+// "1 run", "3 runs": a count with a naive English plural.
+export function plural(n, word) {
+  return `${n} ${word}${n === 1 ? "" : "s"}`;
 }
 
 // Build a neutral, data-driven span label from a list of records carrying a
@@ -102,11 +106,6 @@ export function summarizeNames(names, max = 3) {
 // be misleading) so the empty subhead stays hidden via CSS `:empty`. The
 // dashboard cannot know RALLY_RESULTS_RETENTION_DAYS, so this reports the
 // actually-covered window rather than hardcoding "7-Day".
-// "1 run", "3 runs": a count with a naive English plural.
-export function plural(n, word) {
-  return `${n} ${word}${n === 1 ? "" : "s"}`;
-}
-
 export function formatCoveredSpan(records) {
   // Single pass min/max instead of Math.max(...times): the health history can
   // hold thousands of entries and argument-spreading that many values risks a
@@ -114,7 +113,7 @@ export function formatCoveredSpan(records) {
   let earliest = Infinity;
   let latest = -Infinity;
   let count = 0;
-  for (const r of records || []) {
+  for (const r of records) {
     const ms = parseTimestampMs(r && r.timestamp);
     if (!Number.isFinite(ms)) continue;
     count += 1;

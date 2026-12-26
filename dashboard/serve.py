@@ -34,13 +34,11 @@ STATIC_ASSETS = frozenset({
     "index.html",
     "style.css",
     # Self-contained report renderer assets (loaded by runs/<ts>/<service>.html
-    # via relative ../../ paths). Same-origin, so reports serve under the strict
-    # CSP like every other asset.
+    # via relative ../../ paths).
     "report.css",
     "report.js",
     "vendor/chart.umd.min.js",
     "vendor/inter-variable.woff2",
-    # Stylesheets split by section; loaded in this order by index.html.
     "cards.css",
     "overlays.css",
 })
@@ -54,9 +52,8 @@ ALLOWED_JSON_SYMLINKS = {
     "health.json",
     "health_history.json",
     "announcement-state.json",
-    # Liveness of the current Rally run (state: running|idle). Written atomically
-    # by run_tests.sh, symlinked into /dashboard by entrypoint.sh; dangling until
-    # the first run, so target.is_file() 404s it like announcement-state.json.
+    # Liveness of the current Rally run (state: running|idle): reset to idle at
+    # boot by init_state.sh, rewritten by run_tests.sh.
     "run_state.json",
 }
 THEME_PREFIX = "themes/"
@@ -76,13 +73,8 @@ RESULTS_ROOT = Path(os.environ.get("RESULTS_DIR", "/results")).resolve()
 BRANDING_ROOT = (RESULTS_ROOT / "branding").resolve()
 
 # Strict, locked-down headers for EVERY response: dashboard assets, JSON, and
-# the self-contained Rally reports under runs/. The reports are now rendered by
-# scripts/render_report.py from same-origin assets (report.js, report.css,
-# vendored Chart.js) with their data embedded in a non-executable
-# <script type="application/json"> block, so they need no CDN origins, no
-# inline executable script, and no sandbox carve-out -- the previous
-# REPORT_SECURITY_HEADERS / relaxed-CSP branch was removed with the AngularJS
-# report it existed to serve.
+# the Rally reports under runs/, which load only same-origin assets (report.js,
+# report.css, vendored Chart.js) and so need no carve-out.
 SECURITY_HEADERS = [
     ("X-Frame-Options", "DENY"),
     ("X-Content-Type-Options", "nosniff"),
@@ -92,10 +84,8 @@ SECURITY_HEADERS = [
     (
         # script-src has no 'unsafe-inline': index.html and the reports ship zero
         # inline EXECUTABLE <script> blocks and zero inline event-handler
-        # attributes. The reports' embedded data lives in a
-        # <script type="application/json"> block, which browsers never execute
-        # and CSP script-src does not govern. JS runs only from same-origin files
-        # (js/*.js, report.js, vendor/). style-src KEEPS 'unsafe-inline' because
+        # attributes (the reports' data block is application/json, which
+        # script-src does not govern). style-src KEEPS 'unsafe-inline' because
         # the dashboard modules write inline style="" attributes via innerHTML; CSP has no
         # per-attribute hashing for those. base-uri/form-action/frame-ancestors
         # do not fall back to default-src, so they are locked separately.
@@ -215,9 +205,9 @@ class SecureStaticHandler(BaseHTTPRequestHandler):
         # This prevents serving arbitrary files via symlink or future directory additions.
         rel_str = str(unresolved.relative_to(SERVE_ROOT))
         if rel_str in ALLOWED_STATIC and target.is_relative_to(SERVE_ROOT):
-            return True  # known static asset within dashboard dir
+            return True
         if rel_str in ALLOWED_JSON_SYMLINKS and target.is_relative_to(RESULTS_ROOT):
-            return True  # known JSON symlink resolving into /results/
+            return True
         if (
             rel_str.startswith(THEME_PREFIX)
             and PurePosixPath(rel_str).suffix in ALLOWED_THEME_SUFFIXES
@@ -226,16 +216,9 @@ class SecureStaticHandler(BaseHTTPRequestHandler):
                 or target.is_relative_to(BRANDING_ROOT)
             )
         ):
-            return True  # theme assets from the shipped theme or operator branding dir
-        # Self-contained themed Rally report under
-        # /results/<TIMESTAMP>/<service>.html (via the /dashboard/runs ->
-        # /results symlink), produced by scripts/render_report.py. Served
-        # under the strict SECURITY_HEADERS like every other asset; the regex
-        # is anchored so the timestamp and service segments cannot contain
-        # separators or "..".
-        return bool(
+            return True
+        return bool(  # per-run Rally report (see RUN_REPORT_RE)
             RUN_REPORT_RE.fullmatch(rel_str)
-            and unresolved.suffix.lower() == ".html"
             and target.is_relative_to(RESULTS_ROOT)
         )
 
@@ -251,7 +234,7 @@ class SecureStaticHandler(BaseHTTPRequestHandler):
         # Determine MIME from the requested path's suffix (already allowlisted),
         # not the symlink target's — operator symlinks inside branding/ may
         # point to a file with a different extension.
-        suffix = unresolved.suffix.lower()
+        suffix = unresolved.suffix
         content_type = mimetypes.guess_type(str(unresolved))[0] or "application/octet-stream"
         use_gzip = suffix in COMPRESSIBLE_SUFFIXES and _accepts_gzip(
             self.headers.get("Accept-Encoding", "")
@@ -290,8 +273,8 @@ class SecureStaticHandler(BaseHTTPRequestHandler):
         if cached is not None:
             data = cached[1]
         elif use_gzip and send_body:
-            # mtime=0: the -gz ETag is strong, so recompressing (after an
-            # eviction) must give identical bytes, not a new header timestamp.
+            # mtime=0: the -gz ETag is strong, so recompressing (an uncached file,
+            # or after a restart) must give identical bytes, not a new timestamp.
             data = gzip.compress(data, compresslevel=6, mtime=0)
             if cache_key:
                 _GZIP_CACHE[cache_key] = (etag, data)
@@ -335,8 +318,7 @@ class SecureStaticHandler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "public, max-age=300")
 
     def _send_error(self, code, send_body):
-        # All responses (including errors) carry the single strict header set.
-        reason = self.responses.get(code, ("Error",))[0]
+        reason = self.responses[code][0]
         body = f"{code} {reason}\n".encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "text/plain; charset=utf-8")

@@ -30,7 +30,7 @@ def run_init(tmp_path: Path, **extra: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def test_first_boot_seeds_state_locks_and_logs(tmp_path: Path) -> None:
+def test_first_boot_seeds_state_and_locks(tmp_path: Path) -> None:
     result = run_init(tmp_path, RALLY_SERVICES="nova, Keystone,../etc")
     assert result.returncode == 0, result.stderr
 
@@ -106,9 +106,8 @@ def test_squatter_on_a_published_name_is_replaced(tmp_path: Path, name: str) -> 
 
 
 def test_failed_producer_keeps_the_previous_file(tmp_path: Path) -> None:
-    """publish_json used to sit on the right of a pipe, so a failing jq still
-    moved its empty output over the target: a 0-byte latest_summary.json that
-    the seed-if-missing check then never replaced."""
+    """A failing jq must never publish its empty output: the seed-if-missing
+    check would never replace a 0-byte latest_summary.json."""
     results = tmp_path / "results"
     results.mkdir()
     (results / "dashboard_config.json").write_text('{"old": true}')

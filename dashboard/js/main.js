@@ -13,7 +13,7 @@ import { renderConnection, renderFreshness, renderRunState, showLoadError, updat
 import { renderHealthTimeline, renderUptimeBadge } from "./health.js";
 import { initModal } from "./modal.js";
 import { parseRunHash } from "./status.js";
-import { pruneFailedThemeLinks, resolveThemeAssets } from "./theme.js";
+import { resolveThemeAssets } from "./theme.js";
 import {
   applyLocationHash,
   backToLatest,
@@ -134,5 +134,5 @@ function wireEvents() {
 }
 
 wireEvents();
-pruneFailedThemeLinks();
-Promise.all([resolveThemeAssets(), refresh()]);
+resolveThemeAssets();
+refresh();

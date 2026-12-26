@@ -27,18 +27,12 @@ def _path(rel):
 
 
 class PatchError(RuntimeError):
-    """A patch applied nothing or broke its target; fails the image build."""
-
-
-def _check_compiles(path: str, content: str) -> None:
-    try:
-        compile(content, path, "exec")
-    except SyntaxError as exc:
-        raise PatchError(f"{path}: patched source does not compile: {exc}") from exc
+    """A patch did not fit its target; fails the image build, like the OSError
+    of a missing target and the SyntaxError of one that does not compile."""
 
 
 def _write_checked(path: str, content: str) -> None:
-    _check_compiles(path, content)
+    compile(content, path, "exec")
     with open(path, "w") as f:
         f.write(content)
 
@@ -59,9 +53,7 @@ def _binds_module(imports: list, name: str) -> bool:
 
 
 def _read(path: str) -> str:
-    # A missing target means upstream moved the code: never skip silently.
-    if not os.path.exists(path):
-        raise PatchError(f"{path}: patch target not found")
+    # A missing target means upstream moved the code: let open() raise.
     with open(path, "r") as f:
         return f.read()
 
@@ -85,18 +77,12 @@ def inject_after_imports(path: str, injection: str, requires: str) -> None:
     top-level ``import`` (compile() cannot catch a NameError at import time).
     """
     content = _read(path)
-    try:
-        tree = ast.parse(content)
-    except SyntaxError as exc:
-        raise PatchError(f"{path}: target does not parse: {exc}") from exc
+    tree = ast.parse(content, filename=path)
     # ast gives the true end of a multi-line `from x import (...)` and ignores
     # import-like lines inside docstrings.
     imports = [n for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom))]
     if not _binds_module(imports, requires):
         raise PatchError(f"{path}: no top-level `import {requires}` for the injection to use")
-    if any(ast.unparse(n) == ast.unparse(ast.parse(injection)) for n in tree.body):
-        _check_compiles(path, content)
-        return  # Already patched (a real top-level statement, not a comment)
     lines = content.split("\n")
     lines.insert(imports[-1].end_lineno, "\n" + injection + "\n")
     _write_checked(path, "\n".join(lines))
@@ -107,7 +93,6 @@ def main() -> None:
     # Fix multiprocessing start method compatibility
     # Python 3.14+ changed the default start method from 'fork' to 'forkserver',
     # which breaks Rally's worker process pickling. Force 'fork' method.
-    # On Python 3.13 and earlier this is a no-op (fork is already the default).
     # ==============================================================================
     inject_after_imports(
         _path("rally/task/runner.py"),
@@ -115,9 +100,7 @@ def main() -> None:
         requires="multiprocessing",
     )
 
-    # ==============================================================================
     # Keystone password policy patches
-    # ==============================================================================
 
     # Patch keystone_v3.py create_user to ensure generated random passwords have required complexity
     patch_file(
@@ -134,21 +117,18 @@ def main() -> None:
         r'domain=domain_id, enabled=enabled, options={"ignore_change_password_upon_first_use": True, "ignore_password_expiry": True})'
     )
 
-    # Patch keystone_v2.py
     patch_file(
         _path("rally_openstack/common/services/identity/keystone_v2.py"),
         r'password = password or str\(uuid\.uuid4\(\)\)',
         f'password = password or {_STRONG_PWD_EXPR}',
     )
 
-    # Patch contexts/keystone/users.py
     patch_file(
         _path("rally_openstack/task/contexts/keystone/users.py"),
         r'password = \(str\(uuid\.uuid4\(\)\)',
         f'password = ({_STRONG_PWD_EXPR}',
     )
 
-    # Patch scenarios/keystone/basic.py
     patch_file(
         _path("rally_openstack/task/scenarios/keystone/basic.py"),
         r'password = self\.generate_random_name\(\)',

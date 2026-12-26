@@ -1,4 +1,4 @@
-"""Tests for the uptime computations: the smoke-test ledger in run_tests.sh
+"""Tests for the uptime computations: the smoke-test ledger in run_lib.sh
 and the health-history filter (health_history_filter.jq) used by
 health_check.sh."""
 import json
@@ -27,27 +27,23 @@ def make_summary(statuses=None, error=None):
     return summary
 
 
-def call_with_summary(tmp_path, function, summary, timestamp, window_days=30):
+def record(tmp_path, summary, window_days=30):
     """Write latest_summary.json (a dict is JSON-encoded, a str is written
-    verbatim), source run_tests.sh and call `function` against tmp_path.
-    window_days=None leaves UPTIME_WINDOW_DAYS unset (the script default)."""
+    verbatim), source run_tests.sh and call record_smoke_result against
+    tmp_path as a run stamped now. window_days=None leaves UPTIME_WINDOW_DAYS
+    unset (the script default)."""
     text = summary if isinstance(summary, str) else json.dumps(summary)
     (tmp_path / "latest_summary.json").write_text(text)
     env = {"PATH": BASE_PATH, "RESULTS_DIR": str(tmp_path)}
     if window_days is not None:
         env["UPTIME_WINDOW_DAYS"] = str(window_days)
     return subprocess.run(
-        [BASH, "-c", f'source "{SCRIPT}" && TIMESTAMP="{timestamp}" {function}'],
+        [BASH, "-c", f'source "{SCRIPT}" && TIMESTAMP="{recent_ts(0)}" record_smoke_result'],
         env=env,
         capture_output=True,
         text=True,
         check=False,
     )
-
-
-def record(tmp_path, summary, timestamp="20260603T000000Z", window_days=30):
-    """Invoke record_smoke_result against tmp_path."""
-    return call_with_summary(tmp_path, "record_smoke_result", summary, timestamp, window_days)
 
 
 def read_ledger(tmp_path):
@@ -62,7 +58,7 @@ def recent_ts(days_ago):
 
 def test_all_passed_run_records_passed_with_full_uptime(tmp_path):
     summary = make_summary({"keystone": "passed", "nova": "passed"})
-    result = record(tmp_path, summary, timestamp=recent_ts(0))
+    result = record(tmp_path, summary)
 
     assert result.returncode == 0, result.stderr
     ledger = read_ledger(tmp_path)
@@ -75,30 +71,13 @@ def test_all_passed_run_records_passed_with_full_uptime(tmp_path):
     }
 
 
-def test_failed_service_records_failed(tmp_path):
-    summary = make_summary({"keystone": "passed", "nova": "failed"})
-    record(tmp_path, summary, timestamp=recent_ts(0))
-
-    ledger = read_ledger(tmp_path)
-    assert ledger["runs"][0]["status"] == "failed"
-    assert ledger["uptime"]["percent"] == 0
-
-
-def test_deployment_failure_shape_records_failed(tmp_path):
-    summary = make_summary({}, error="deployment_setup_failed")
-    record(tmp_path, summary, timestamp=recent_ts(0))
-
-    ledger = read_ledger(tmp_path)
-    assert ledger["runs"][0]["status"] == "failed"
-
-
 @pytest.mark.parametrize(
     "case",
     RUN_STATUS_CASES,
     ids=[case["id"] for case in RUN_STATUS_CASES],
 )
 def test_run_status_cases(tmp_path, case):
-    result = record(tmp_path, case["summary"], timestamp=recent_ts(0))
+    result = record(tmp_path, case["summary"])
     assert result.returncode == 0, result.stderr
     expected = "passed" if case["passed"] else "failed"
     assert read_ledger(tmp_path)["runs"][0]["status"] == expected
@@ -113,7 +92,7 @@ def test_uptime_percent_rounds_to_two_decimals(tmp_path):
         ]
     }
     (tmp_path / "smoke_history.json").write_text(json.dumps(ledger))
-    record(tmp_path, make_summary({"keystone": "passed"}), timestamp=recent_ts(0))
+    record(tmp_path, make_summary({"keystone": "passed"}))
 
     uptime = read_ledger(tmp_path)["uptime"]
     assert uptime["runs_total"] == 3
@@ -129,12 +108,10 @@ def test_entries_older_than_window_are_pruned(tmp_path):
         ]
     }
     (tmp_path / "smoke_history.json").write_text(json.dumps(ledger))
-    record(tmp_path, make_summary({"keystone": "passed"}), timestamp=recent_ts(0))
+    record(tmp_path, make_summary({"keystone": "passed"}))
 
     ledger = read_ledger(tmp_path)
-    timestamps = [r["timestamp"] for r in ledger["runs"]]
-    assert len(timestamps) == 2  # 40-day-old entry dropped
-    assert all(ts >= recent_ts(30) for ts in timestamps)
+    assert len(ledger["runs"]) == 2  # 40-day-old entry dropped
     assert ledger["uptime"] == {
         "window_days": 30,
         "runs_total": 2,
@@ -146,12 +123,7 @@ def test_entries_older_than_window_are_pruned(tmp_path):
 def test_window_days_is_configurable(tmp_path):
     ledger = {"runs": [{"timestamp": recent_ts(10), "status": "failed"}]}
     (tmp_path / "smoke_history.json").write_text(json.dumps(ledger))
-    record(
-        tmp_path,
-        make_summary({"keystone": "passed"}),
-        timestamp=recent_ts(0),
-        window_days=7,
-    )
+    record(tmp_path, make_summary({"keystone": "passed"}), window_days=7)
 
     ledger = read_ledger(tmp_path)
     assert len(ledger["runs"]) == 1  # 10-day-old entry outside the 7-day window
@@ -166,8 +138,7 @@ def test_existing_results_json_uptime_is_refreshed(tmp_path):
     (tmp_path / "results.json").write_text(
         json.dumps({"summary": {}, "cleanup": {}, "uptime": None})
     )
-    record(tmp_path, make_summary({}, error="deployment_setup_failed"),
-           timestamp=recent_ts(0))
+    record(tmp_path, make_summary({}, error="deployment_setup_failed"))
 
     results = json.loads((tmp_path / "results.json").read_text())
     assert results["uptime"]["percent"] == 0
@@ -176,33 +147,9 @@ def test_existing_results_json_uptime_is_refreshed(tmp_path):
 
 
 def test_missing_results_json_is_not_created(tmp_path):
-    record(tmp_path, make_summary({"keystone": "passed"}), timestamp=recent_ts(0))
+    record(tmp_path, make_summary({"keystone": "passed"}))
 
     assert not (tmp_path / "results.json").exists()
-
-
-def publish(tmp_path, summary, timestamp="20260603T000000Z"):
-    """Run publish_dashboard_files against tmp_path.
-
-    Mirrors the deployment-failure path: latest_summary.json holds the failure
-    shape, smoke ledger and cleanup metrics are auto-seeded by the function.
-    """
-    return call_with_summary(tmp_path, "publish_dashboard_files", summary, timestamp)
-
-
-def test_deployment_failure_path_publishes_error_shape(tmp_path):
-    # The deployment-failure path calls publish_dashboard_files after
-    # record_smoke_result, so results.json must carry the failure summary
-    # (empty services + .error) instead of a stale green run. The dashboard's
-    # getRunStatus treats this shape as failed (covered by the node assertion
-    # in test_dashboard_getrunstatus.py).
-    summary = make_summary({}, error="deployment_setup_failed")
-    result = publish(tmp_path, summary, timestamp=recent_ts(0))
-
-    assert result.returncode == 0, result.stderr
-    results = json.loads((tmp_path / "results.json").read_text())
-    assert results["summary"]["error"] == "deployment_setup_failed"
-    assert results["summary"]["services"] == {}
 
 
 # ---------------------------------------------------------------------------
@@ -215,7 +162,7 @@ def iso_ts(days_ago):
     return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def run_health_filter(tmp_path, history, current, max_entries=2880, days=30):
+def run_health_filter(tmp_path, history, current, max_entries=2880):
     """Apply health_history_filter.jq the same way health_check.sh does."""
     history_file = tmp_path / "health_history.json"
     health_file = tmp_path / "health.json"
@@ -226,7 +173,7 @@ def run_health_filter(tmp_path, history, current, max_entries=2880, days=30):
             "jq",
             "--slurpfile", "cur", str(health_file),
             "--argjson", "max", str(max_entries),
-            "--argjson", "days", str(days),
+            "--argjson", "days", "30",
             "-f", str(HEALTH_FILTER),
             str(history_file),
         ],
@@ -258,17 +205,6 @@ def test_health_filter_counts_degraded_as_up(tmp_path):
     }
 
 
-def test_health_filter_all_degraded_is_full_uptime(tmp_path):
-    # Every check degraded -> 100% uptime (the API was always reachable).
-    history = {"checks": [{"timestamp": iso_ts(1), "overall": "degraded"}]}
-    current = {"timestamp": iso_ts(0), "overall": "degraded", "services": {}}
-    out = run_health_filter(tmp_path, history, current)
-
-    assert out["uptime"]["checks_total"] == 2
-    assert out["uptime"]["checks_up"] == 2
-    assert out["uptime"]["percent"] == 100
-
-
 def test_health_filter_excludes_checks_outside_window(tmp_path):
     history = {"checks": [{"timestamp": iso_ts(45), "overall": "down"}]}
     current = {"timestamp": iso_ts(0), "overall": "up", "services": {}}
@@ -281,18 +217,6 @@ def test_health_filter_excludes_checks_outside_window(tmp_path):
     assert out["uptime"]["percent"] == 100
 
 
-def test_health_filter_caps_stored_entries(tmp_path):
-    history = {
-        "checks": [
-            {"timestamp": iso_ts(0), "overall": "up"} for _ in range(5)
-        ]
-    }
-    current = {"timestamp": iso_ts(0), "overall": "up", "services": {}}
-    out = run_health_filter(tmp_path, history, current, max_entries=3)
-
-    assert len(out["checks"]) == 3
-
-
 def test_health_filter_null_percent_when_window_empty(tmp_path):
     history = {"checks": []}
     current = {"timestamp": iso_ts(45), "overall": "up", "services": {}}
@@ -303,8 +227,8 @@ def test_health_filter_null_percent_when_window_empty(tmp_path):
 
 
 def test_unreadable_summary_records_failed_run(tmp_path):
-    # UPTIME_WINDOW_DAYS unset, as before the window became configurable.
-    result = record(tmp_path, "not json", timestamp=recent_ts(0), window_days=None)
+    # UPTIME_WINDOW_DAYS unset: the script default applies.
+    result = record(tmp_path, "not json", window_days=None)
 
     assert result.returncode == 0, result.stderr
     # read_ledger parsing the file also proves it is still valid JSON

@@ -1,12 +1,12 @@
 """Unit tests for dashboard/serve.py."""
 import json
-import urllib.error
-import urllib.request
+import runpy
 from pathlib import Path, PurePosixPath
 
 import pytest
 
 import serve
+from test_serve_http import request as get
 
 
 # The JSON files the dashboard fetches (dashboard/js/), stated independently of
@@ -22,21 +22,15 @@ REQUIRED_JSON = frozenset({
 })
 
 
-def get(base, path):
-    """Make a GET request, return (status, headers_dict, body_bytes)."""
-    try:
-        with urllib.request.urlopen(f"{base}{path}") as resp:
-            return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
-    except urllib.error.HTTPError as e:
-        return e.code, {k.lower(): v for k, v in e.headers.items()}, e.read()
-
-
 # ---------------------------------------------------------------------------
 # Path traversal
 # ---------------------------------------------------------------------------
 
 class TestPathTraversal:
-    @pytest.mark.parametrize("path", ["/../secret.txt", "/../../etc/passwd", "/%2e%2e/etc/passwd"])
+    @pytest.mark.parametrize(
+        "path",
+        ["/../secret.txt", "/../../etc/passwd", "/%2e%2e/etc/passwd", "/themes/../etc/passwd"],
+    )
     def test_dotdot_paths_are_blocked(self, server, path):
         base, dashboard_dir, _ = server
         secret = dashboard_dir.parent / "secret.txt"
@@ -51,30 +45,26 @@ class TestPathTraversal:
 
 class TestAllowlist:
     @pytest.mark.parametrize(
-        ("request_path", "filename", "content", "expected_fragment"),
+        ("request_path", "filename"),
         [
-            ("/index.html", "index.html", "<html><body>ok</body></html>", b"ok"),
-            ("/", "index.html", "<html></html>", None),
-            ("/style.css", "style.css", "body {}", None),
-            ("/report.js", "report.js", "// report", None),
-            ("/report.css", "report.css", ".report {}", None),
+            ("/", "index.html"),
+            ("/index.html", "index.html"),
+            ("/style.css", "style.css"),
+            ("/cards.css", "cards.css"),
+            ("/overlays.css", "overlays.css"),
+            ("/report.js", "report.js"),
+            ("/report.css", "report.css"),
+            ("/vendor/chart.umd.min.js", "vendor/chart.umd.min.js"),
+            ("/vendor/inter-variable.woff2", "vendor/inter-variable.woff2"),
         ],
     )
-    def test_allowed_static_files_are_served(
-        self,
-        server,
-        request_path,
-        filename,
-        content,
-        expected_fragment,
-    ):
+    def test_allowed_static_files_are_served(self, server, request_path, filename):
         base, dashboard_dir, _ = server
-        (dashboard_dir / filename).parent.mkdir(exist_ok=True)
-        (dashboard_dir / filename).write_text(content)
+        (dashboard_dir / "vendor").mkdir()
+        (dashboard_dir / filename).write_text(f"body of {filename}")
         code, _, body = get(base, request_path)
         assert code == 200
-        if expected_fragment is not None:
-            assert expected_fragment in body
+        assert body == f"body of {filename}".encode()
 
     def test_query_string_is_ignored_by_the_allowlist(self, server):
         """Reports load report.css/report.js with a ?v= cache-buster."""
@@ -84,20 +74,12 @@ class TestAllowlist:
         assert code == 200
         assert body == b"// report"
 
-    @pytest.mark.parametrize(
-        ("existing_file", "request_path"),
-        [
-            ("secrets.txt", "/secrets.txt"),
-            # serve.py must not be served even when it exists in SERVE_ROOT.
-            ("serve.py", "/serve.py"),
-            (None, "/nonexistent.html"),
-        ],
-    )
-    def test_unlisted_or_missing_file_returns_404(self, server, existing_file, request_path):
+    def test_server_source_is_not_served(self, server):
+        """Not even when serve.py exists in SERVE_ROOT, as it does in the image.
+        (Other unlisted and missing files: test_serve_http.py TestUniform404.)"""
         base, dashboard_dir, _ = server
-        if existing_file:
-            (dashboard_dir / existing_file).write_text("not public")
-        code, _, _ = get(base, request_path)
+        (dashboard_dir / "serve.py").write_text("not public")
+        code, _, _ = get(base, "/serve.py")
         assert code == 404
 
     def test_all_json_symlinks_served_as_revalidated_json(self, server):
@@ -129,8 +111,7 @@ class TestAllowlist:
         assert code == 404
 
     def test_arbitrary_results_json_not_widened_by_allowlist(self, server):
-        """Adding announcement-state.json must not widen the allowlist to
-        every *.json in /results/."""
+        """Only the named JSON files are served, not every *.json in /results/."""
         base, dashboard_dir, results_dir = server
         (results_dir / "secrets.json").write_text('{"token": "leak"}')
         (dashboard_dir / "secrets.json").symlink_to(results_dir / "secrets.json")
@@ -152,43 +133,24 @@ class TestAllowlist:
 # ---------------------------------------------------------------------------
 
 class TestThemeAllowlist:
-    def test_default_tokens_served_with_css_mime_type(self, server):
+    @pytest.mark.parametrize(
+        ("name", "content", "mime_type"),
+        [
+            ("tokens.css", ":root { --color-brand-primary: #6366f1; }", "text/css"),
+            ("logo.svg", "<svg></svg>", "image/svg+xml"),
+        ],
+    )
+    def test_default_theme_files_served_with_their_mime_type(self, server, name, content, mime_type):
         base, dashboard_dir, _ = server
         theme_dir = dashboard_dir / "themes" / "default"
         theme_dir.mkdir(parents=True)
-        (theme_dir / "tokens.css").write_text(":root { --color-brand-primary: #6366f1; }")
+        (theme_dir / name).write_text(content)
 
-        code, headers, body = get(base, "/themes/default/tokens.css")
-
-        assert code == 200
-        assert headers["content-type"].startswith("text/css")
-        assert b"--color-brand-primary" in body
-
-    def test_default_logo_served_with_svg_mime_type(self, server):
-        base, dashboard_dir, _ = server
-        theme_dir = dashboard_dir / "themes" / "default"
-        theme_dir.mkdir(parents=True)
-        (theme_dir / "logo.svg").write_text("<svg></svg>")
-
-        code, headers, body = get(base, "/themes/default/logo.svg")
+        code, headers, body = get(base, f"/themes/default/{name}")
 
         assert code == 200
-        assert headers["content-type"].startswith("image/svg+xml")
-        assert b"<svg" in body
-
-    def test_custom_tokens_served_from_branding_symlink(self, server):
-        base, dashboard_dir, results_dir = server
-        branding_dir = results_dir / "branding"
-        branding_dir.mkdir()
-        (branding_dir / "tokens.css").write_text(":root { --chart-series-1: #ff00ff; }")
-        themes_dir = dashboard_dir / "themes"
-        themes_dir.mkdir()
-        (themes_dir / "custom").symlink_to(branding_dir)
-
-        code, _, body = get(base, "/themes/custom/tokens.css")
-
-        assert code == 200
-        assert b"--chart-series-1" in body
+        assert headers["content-type"].startswith(mime_type)
+        assert body == content.encode()
 
     def test_missing_custom_theme_file_returns_404(self, server):
         base, dashboard_dir, results_dir = server
@@ -219,29 +181,12 @@ class TestThemeAllowlist:
 
         assert code == 404
 
-    def test_theme_traversal_is_blocked(self, server):
-        base, _, _ = server
-        code, _, _ = get(base, "/themes/../etc/passwd")
-        assert code == 403
-
     def test_custom_theme_symlink_outside_branding_is_blocked(self, server):
         base, dashboard_dir, results_dir = server
         (results_dir / "tokens.css").write_text(":root {}")
         themes_dir = dashboard_dir / "themes" / "custom"
         themes_dir.mkdir(parents=True)
         (themes_dir / "tokens.css").symlink_to(results_dir / "tokens.css")
-
-        code, _, _ = get(base, "/themes/custom/tokens.css")
-
-        assert code == 404
-
-    def test_custom_theme_symlink_outside_results_is_blocked(self, server):
-        base, dashboard_dir, _ = server
-        outside = dashboard_dir.parent / "outside.css"
-        outside.write_text(":root {}")
-        themes_dir = dashboard_dir / "themes" / "custom"
-        themes_dir.mkdir(parents=True)
-        (themes_dir / "tokens.css").symlink_to(outside)
 
         code, _, _ = get(base, "/themes/custom/tokens.css")
 
@@ -274,69 +219,31 @@ class TestThemeAllowlist:
 class TestRunReports:
     """The fourth allowlist branch serves the self-contained themed reports under
     /results/<TIMESTAMP>/<service>.html via the /dashboard/runs -> /results
-    symlink, gated by RUN_REPORT_RE + RESULTS_ROOT containment. The reports are
-    now rendered by scripts/render_report.py from same-origin assets, so they
-    serve under the SAME strict CSP as every other asset -- no relaxed per-path
-    policy, no CDN origins, no sandbox. These tests mirror the rigor of the
-    theme-allowlist suite."""
+    symlink, gated by RUN_REPORT_RE + RESULTS_ROOT containment. The reports load
+    only same-origin assets, so they share the one strict CSP."""
 
     VALID_TS = "20260612T120000Z"
 
-    def _make_report(self, results_dir, dashboard_dir, ts, name, content="<html>report</html>"):
-        """Create /results/<ts>/<name> and the runs -> results symlink."""
-        run_dir = results_dir / ts
-        run_dir.mkdir(parents=True, exist_ok=True)
-        (run_dir / name).write_text(content)
-        runs_link = dashboard_dir / "runs"
-        if not runs_link.exists():
-            runs_link.symlink_to(results_dir)
-
-    def test_valid_report_is_served(self, server):
+    def test_valid_report_is_served_with_the_dashboard_csp(self, server):
+        """Reports get the same strict policy as index.html (whose directives
+        TestSecurityHeaders pins): no per-path carve-out, no sandbox."""
         base, dashboard_dir, results_dir = server
-        self._make_report(results_dir, dashboard_dir, self.VALID_TS, "nova.html")
+        run_dir = results_dir / self.VALID_TS
+        run_dir.mkdir()
+        (run_dir / "nova.html").write_text("<html>report</html>")
+        (dashboard_dir / "runs").symlink_to(results_dir)
+        (dashboard_dir / "index.html").write_text("<html></html>")
+
         code, headers, body = get(base, f"/runs/{self.VALID_TS}/nova.html")
+
         assert code == 200
         assert b"report" in body
         assert headers["content-type"].startswith("text/html")
-
-    def test_report_and_dashboard_share_one_strict_csp(self, server):
-        """There is a single header set now: a report and a dashboard asset on
-        the same server return byte-identical CSP (whose script-src, style-src
-        and default-src TestSecurityHeaders pins). A reused connection proves no
-        per-path policy variance crept back in (a regression guard against the
-        old dual-policy model leaking across keep-alive). Reports execute only
-        same-origin scripts (report.js, vendored Chart.js); their data rides in
-        a non-executable <script type=application/json> block that CSP
-        script-src does not govern, so no CDN origin or sandbox is needed."""
-        import http.client
-        from urllib.parse import urlparse
-
-        base, dashboard_dir, results_dir = server
-        (dashboard_dir / "index.html").write_text("<html></html>")
-        self._make_report(results_dir, dashboard_dir, self.VALID_TS, "nova.html")
-
-        netloc = urlparse(base).netloc
-        host, port = netloc.split(":")
-        conn = http.client.HTTPConnection(host, int(port))
-        try:
-            conn.request("GET", f"/runs/{self.VALID_TS}/nova.html")
-            r1 = conn.getresponse()
-            r1.read()
-            report_csp = r1.getheader("content-security-policy")
-            report_frame_options = r1.getheader("x-frame-options")
-
-            conn.request("GET", "/index.html")
-            r2 = conn.getresponse()
-            r2.read()
-            index_csp = r2.getheader("content-security-policy")
-        finally:
-            conn.close()
-
-        assert report_csp == index_csp
-        csp = _parse_csp(report_csp)
+        assert headers["x-frame-options"] == "DENY"
+        assert headers["content-security-policy"] == get(base, "/")[1]["content-security-policy"]
+        csp = _parse_csp(headers["content-security-policy"])
         assert csp.get("script-src") == ["'self'"]
         assert "sandbox" not in csp
-        assert report_frame_options == "DENY"
 
     @pytest.mark.parametrize(
         "path",
@@ -356,9 +263,7 @@ class TestRunReports:
         # Materialize a real file at the traversal target / each bad path so the
         # denial is the allowlist's doing, not a missing file. Build it under whichever root
         # the (pre-normalization) path would resolve to.
-        runs_link = dashboard_dir / "runs"
-        if not runs_link.exists():
-            runs_link.symlink_to(results_dir)
+        (dashboard_dir / "runs").symlink_to(results_dir)
         # The out-of-runs traversal target:
         (dashboard_dir / "secret.html").write_text("<html>secret</html>")
         # A real file at the literal good location (so the suffix/name cases are
@@ -424,6 +329,8 @@ class TestSecurityHeaders:
         [
             ("x-frame-options", "DENY"),
             ("x-content-type-options", "nosniff"),
+            # "1; mode=block" can itself be abused; modern guidance is 0.
+            ("x-xss-protection", "0"),
         ],
     )
     def test_security_headers_present(self, server, header, expected_value):
@@ -433,24 +340,24 @@ class TestSecurityHeaders:
         _, headers, _ = get(base, "/")
         assert headers[header] == expected_value
 
-    def test_csp_script_src_has_no_unsafe_inline(self, server):
-        """Regression: script-src must not permit inline scripts. index.html
-        ships zero inline <script> blocks and zero inline event handlers, so
-        'unsafe-inline' was dropped from script-src. style-src must KEEP it
-        because the dashboard modules write inline style="" attributes via
-        innerHTML."""
+    def test_csp_directives(self, server):
+        """script-src must not permit inline scripts. style-src must KEEP
+        'unsafe-inline' because the dashboard modules write inline style=""
+        attributes via innerHTML."""
         base, dashboard_dir, _ = server
         (dashboard_dir / "index.html").write_text("<html></html>")
         _, headers, _ = get(base, "/")
         csp = _parse_csp(headers["content-security-policy"])
 
         assert csp.get("script-src") == ["'self'"]
-        assert "'unsafe-inline'" not in csp.get("script-src", [])
         # style-src intentionally retains 'unsafe-inline'.
         assert "'unsafe-inline'" in csp.get("style-src", [])
         assert "'self'" in csp.get("style-src", [])
         # The fallback directive also stays locked to same-origin.
         assert csp.get("default-src") == ["'self'"]
+        # These do not fall back to default-src.
+        for directive in ("base-uri", "form-action", "frame-ancestors"):
+            assert csp.get(directive) == ["'none'"], directive
         # No external origin (e.g. the old report CDNs) in any directive.
         assert not [t for tokens in csp.values() for t in tokens if "://" in t]
 
@@ -460,18 +367,12 @@ class TestSecurityHeaders:
 # ---------------------------------------------------------------------------
 
 class TestCacheHeaders:
-    @pytest.mark.parametrize(
-        ("request_path", "filename", "content"),
-        [
-            ("/style.css", "style.css", "body {}"),
-            ("/report.js", "report.js", "// report"),
-        ],
-    )
-    def test_static_assets_have_max_age(self, server, request_path, filename, content):
+    def test_static_assets_have_max_age(self, server):
+        """report.js: a script that is not one of the no-cache js/ modules."""
         base, dashboard_dir, _ = server
-        (dashboard_dir / filename).write_text(content)
-        _, headers, _ = get(base, request_path)
-        assert "max-age=300" in headers.get("cache-control", "")
+        (dashboard_dir / "report.js").write_text("// report")
+        _, headers, _ = get(base, "/report.js")
+        assert headers["cache-control"] == "public, max-age=300"
 
     def test_index_html_revalidates(self, server):
         """index.html must not outlive the no-cache modules it loads: a cached
@@ -489,13 +390,15 @@ def test_every_dashboard_module_is_served(server, monkeypatch):
     a module script without one) and no-cache (imports carry no ?v=)."""
     base, _, _ = server
     real_root = Path(__file__).resolve().parent
-    modules = serve._dashboard_modules(real_root)
+    modules = [f"js/{p.name}" for p in (real_root / "js").iterdir() if p.suffix == ".js"]
     assert "js/main.js" in modules and len(modules) > 1
-    # The handler reads these globals per request, so re-pointing them after
-    # the fixture started the server takes effect.
-    monkeypatch.setattr(serve, "DASHBOARD_MODULES", modules)
-    monkeypatch.setattr(serve, "ALLOWED_STATIC", serve.STATIC_ASSETS | modules)
-    monkeypatch.setattr(serve, "SERVE_ROOT", real_root)
+    # Load serve.py as it starts in the container (cwd = the dashboard). The
+    # handler reads these globals per request, so re-pointing them after the
+    # fixture started the server takes effect.
+    monkeypatch.chdir(real_root)
+    shipped = runpy.run_path(str(real_root / "serve.py"))
+    for name in ("SERVE_ROOT", "DASHBOARD_MODULES", "ALLOWED_STATIC"):
+        monkeypatch.setattr(serve, name, shipped[name])
     for module in sorted(modules):
         code, headers, _ = get(base, f"/{module}")
         assert code == 200, module

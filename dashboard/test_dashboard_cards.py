@@ -6,7 +6,6 @@ from pathlib import Path
 
 from node_testlib import FAKE_DOM, assert_cases, imports, requires_node, run_json, run_module
 
-# The active-ness case table is shared with the exporter's Python test.
 ANNOUNCEMENT_CASES = json.loads(
     (Path(__file__).resolve().parents[1] / "testdata" / "announcement_active_cases.json").read_text()
 )
@@ -57,16 +56,25 @@ def test_service_card_is_a_keyboard_button():
     assert out == [0, "button", "nova: failed. Open scenario details", "active", True]
 
 
-def test_cleanup_badge_covers_rgw_and_context_leftovers():
+def test_cleanup_badge_precedence_and_classes():
+    """A failed listing reads as 0 orphans, so a blind scan must not say OK;
+    real leftovers (ISSUES) outrank it."""
     out = run_json(
         imports("status", "cleanupBadge")
         + "process.stdout.write(JSON.stringify(["
+        " {cleanup_failed: 1, openstack_scan_status: 'error'},"
+        " {cleanup_failed: 0, openstack_scan_status: 'error'},"
         " {rgw_scan_status: 'error'}, {rgw_orphaned_users: 2},"
         " {context_details: {networks: 1}}, {context_cleanup_warning: 1},"
-        " {rgw_scan_status: 'skipped', context_details: {networks: 0}}]"
-        ".map((c) => cleanupBadge(c).text)));"
+        " {rgw_scan_status: 'skipped', context_details: {networks: 0}},"
+        " {cleanup_failed: 0, details: {}}]"
+        ".map((c) => { const { text, cls } = cleanupBadge(c); return [text, cls]; })));"
     )
-    assert out == ["SCAN ERROR", "RGW ORPHANS", "CONTEXT LEFTOVERS", "CONTEXT LEFTOVERS", "OK"]
+    assert out == [
+        ["ISSUES", "error"], ["SCAN ERROR", "error"], ["SCAN ERROR", "error"],
+        ["RGW ORPHANS", "warn"], ["CONTEXT LEFTOVERS", "warn"], ["CONTEXT LEFTOVERS", "warn"],
+        ["OK", "ok"], ["OK", "ok"],
+    ]
 
 
 def test_render_cleanup_shows_context_rgw_and_scan_errors():
@@ -144,6 +152,7 @@ def test_closing_the_modal_falls_back_to_the_services_heading():
         "const opener = els.servicesGrid.children[0];"
         "opener.focus(); opener.dispatch('keydown', {key: 'Enter'});"
         "renderServiceCards({timestamp: 't', services: {}}, {runs: []}, null);"  # nova is gone
+        "document.getElementById('servicesSectionTitle').tabIndex = null;"  # not the fake's -1
         "els.modalClose.dispatch('click');"
         "process.stdout.write(JSON.stringify([document.activeElement === els.servicesSectionTitle,"
         " els.servicesSectionTitle.tabIndex]));"
@@ -186,9 +195,6 @@ def test_card_focus_survives_a_refresh():
 
 
 def test_is_announcement_active_matches_shared_cases():
-    """KEEP IN SYNC with announcement_metrics.py: the exporter runs the same
-    table (testdata/announcement_active_cases.json), including the
-    prototype-key types that must not pass as one of the three enum types."""
     cases = ANNOUNCEMENT_CASES["cases"]
     records = [case["record"] for case in cases]
     out = run_json(

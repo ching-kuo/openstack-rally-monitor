@@ -61,7 +61,6 @@ export function showLoadError() {
 // One "<prefix> 12m ago" line; amber with an "(overdue)" suffix (so color is not
 // the only signal) when `isOverdue(ms)` says so.
 function renderAge(el, prefix, ts, isOverdue, nowMs) {
-  if (!el) return;
   const ms = parseTimestampMs(ts);
   if (!Number.isFinite(ms)) {
     el.textContent = `${prefix}: ${formatTimestamp(ts)}`;
@@ -104,7 +103,7 @@ export function renderFreshness(results, health, config, nowMs) {
       nowMs,
     );
     healthEl.hidden = false;
-  } else if (healthEl) {
+  } else {
     healthEl.hidden = true;
   }
 }
@@ -113,7 +112,6 @@ export function renderFreshness(results, health, config, nowMs) {
 // rendering the last good copy, so say how old it is.
 export function renderConnection(reachable, resultsOk, loadedMs) {
   const chip = document.getElementById("connectionChip");
-  if (!chip) return;
   if (resultsOk) {
     chip.hidden = true;
     chip.textContent = "";
@@ -126,7 +124,7 @@ export function renderConnection(reachable, resultsOk, loadedMs) {
   chip.hidden = false;
 }
 
-// A "running" state older than this is treated as idle. entrypoint.sh resets
+// A "running" state older than this is treated as idle. init_state.sh resets
 // run_state.json to idle on every boot, so a stale "running" can only arise on
 // a long-lived container whose run was SIGKILL'd without firing run_tests.sh's
 // EXIT trap (e.g. OOM-kill). Without this guard the chip would pulse forever.
@@ -137,10 +135,8 @@ const RUN_STATE_STALE_MS = 24 * 60 * 60 * 1000; // 24h
 // or stale (see RUN_STATE_STALE_MS).
 export function renderRunState(runState) {
   const chip = document.getElementById("runStateChip");
-  if (!chip) return;
 
-  // Parse once via the shared helper (it accepts both ISO 8601 and the compact
-  // rally form). Unparseable started_at fails safe by NOT showing a forever-chip.
+  // Unparseable started_at fails safe by NOT showing a forever-chip.
   const startedMs =
     runState && runState.state === "running" ? parseTimestampMs(runState.started_at) : NaN;
   const isRunning =

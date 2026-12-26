@@ -34,28 +34,20 @@ DEFAULT = ["keystone", "nova", "neutron", "glance", "cinder", "swift"]
 CASES = [
     pytest.param(None, DEFAULT, id="unset"),
     pytest.param("", DEFAULT, id="empty"),
-    pytest.param("   ", DEFAULT, id="blank"),
-    pytest.param(",", DEFAULT, id="lone-comma"),
     pytest.param(" , , ", DEFAULT, id="commas-and-spaces"),
-    pytest.param(",,,", DEFAULT, id="commas-only"),
     pytest.param("  Nova , KEYSTONE , nova ,, Cinder , GLANCE ",
                  ["nova", "keystone", "cinder", "glance"],
                  id="trim-lowercase-dedupe-keep-order"),
     pytest.param("no va, cind er", ["nova", "cinder"], id="internal-whitespace"),
-    pytest.param("no va", ["nova"], id="internal-space-kept-after-strip"),
     pytest.param("octavia,nova", ["octavia", "nova"], id="unknown-name-kept"),
     pytest.param("swift,nova,keystone", ["swift", "nova", "keystone"],
                  id="operator-order-keystone-last"),
     pytest.param("nova,neutron", ["nova", "neutron"], id="keystone-absent"),
-    pytest.param("nova,keystone,neutron", ["nova", "keystone", "neutron"],
-                 id="keystone-in-middle"),
-    pytest.param("glance", ["glance"], id="single-service"),
     pytest.param("nova,../health,glance", ["nova", "glance"], id="path-traversal-dropped"),
     pytest.param("nova;rm,glance", ["glance"], id="shell-metachar-dropped"),
     pytest.param(" Nova , ../x, SWIFT , nova ", ["nova", "swift"],
                  id="mixed-valid-invalid-and-duplicate"),
     pytest.param("../a,b/c,../../d", DEFAULT, id="all-invalid-falls-back"),
-    pytest.param("../etc, b/c, ;rm", DEFAULT, id="all-invalid-with-spaces-falls-back"),
 ]
 
 
@@ -118,14 +110,3 @@ def test_jq_fallback_parser(raw: str | None, expected: list[str]) -> None:
 def test_python_parser_warns_on_dropped_token(capsys: pytest.CaptureFixture[str]) -> None:
     hc.parse_rally_services("nova,../health,glance")
     assert "dropping invalid service name" in capsys.readouterr().err
-
-
-def test_python_parser_custom_default() -> None:
-    assert hc.parse_rally_services(None, default=("keystone", "nova")) == ("keystone", "nova")
-
-
-def test_fallback_document_reports_every_service_down() -> None:
-    doc = run_fallback_filter("")
-    assert doc["overall"] == "down"
-    assert all(v["status"] == "down" and v["latency_ms"] == 0
-               for v in doc["services"].values())

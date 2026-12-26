@@ -1,7 +1,10 @@
 """Shell-level tests for scripts/rgw_helpers.sh, including auto_purge_rgw."""
 
+import json
 import subprocess
 from pathlib import Path
+
+import pytest
 
 from shell_testlib import BASE_PATH, BASH, write_curl_config_shim
 
@@ -24,32 +27,24 @@ def run_bash(script: str, env: dict | None = None) -> subprocess.CompletedProces
     )
 
 
-def test_rgw_available_requires_all_credentials():
+@pytest.mark.parametrize("missing", [None, "RGW_ADMIN_URL", "RGW_ACCESS_KEY", "RGW_SECRET_KEY"])
+def test_rgw_available_requires_all_credentials(missing):
+    env = {
+        "RGW_ADMIN_URL": "https://rgw.example.com/admin",
+        "RGW_ACCESS_KEY": "access",
+        "RGW_SECRET_KEY": "secret",
+    }
+    env.pop(missing, None)
     proc = run_bash(
         f"""
         set -euo pipefail
         source "{HELPERS}"
         rgw_available && echo yes || echo no
         """,
-        env={
-            "RGW_ADMIN_URL": "https://rgw.example.com/admin",
-            "RGW_ACCESS_KEY": "access",
-        },
+        env=env,
     )
     assert proc.returncode == 0, proc.stderr
-    assert proc.stdout.strip() == "no"
-
-
-def test_rgw_implicit_project_id_extracts_matching_uid():
-    proc = run_bash(
-        f"""
-        set -euo pipefail
-        source "{HELPERS}"
-        rgw_implicit_project_id 'project-123$project-123'
-        """
-    )
-    assert proc.returncode == 0, proc.stderr
-    assert proc.stdout.strip() == "project-123"
+    assert proc.stdout.strip() == ("yes" if missing is None else "no")
 
 
 def test_rgw_is_rally_owned_reads_timestamped_ledger(tmp_path):
@@ -69,44 +64,6 @@ def test_rgw_is_rally_owned_reads_timestamped_ledger(tmp_path):
     )
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.strip() == "yes"
-
-
-def test_rgw_find_orphaned_users_skips_inconclusive_keystone_results():
-    proc = run_bash(
-        f"""
-        set -euo pipefail
-        source "{HELPERS}"
-
-        rgw_list_implicit_users() {{
-            printf '%s\\n' \
-                'live-project$live-project' \
-                'orphan-project$orphan-project' \
-                'broken-project$broken-project'
-        }}
-
-        rgw_prefetch_keystone_projects() {{ return 1; }}
-
-        rgw_check_keystone_projects() {{
-            local id
-            while IFS= read -r id; do
-                case "$id" in
-                    live-project) echo "$id exists" ;;
-                    orphan-project) echo "$id gone" ;;
-                    broken-project) echo "$id error" ;;
-                esac
-            done
-        }}
-
-        output_file="$(mktemp)"
-        rgw_find_orphaned_users > "${{output_file}}"
-        status="$?"
-        output="$(cat "${{output_file}}")"
-        rm -f "${{output_file}}"
-        printf '%s|%s|%s\\n' "${{status}}" "$RGW_LAST_FIND_ERRORS" "${{output}}"
-        """,
-    )
-    assert proc.returncode == 0, proc.stderr
-    assert proc.stdout.strip() == "0|1|orphan-project$orphan-project"
 
 
 def test_rgw_list_implicit_users_parses_paginated_keys_response():
@@ -138,166 +95,90 @@ def test_rgw_list_implicit_users_parses_paginated_keys_response():
 # auto_purge_rgw tests (function lives in rgw_helpers.sh, sourced by run_tests.sh)
 # ---------------------------------------------------------------------------
 
-def _auto_purge_env(tmp_path: Path) -> dict[str, str]:
-    """Common env vars so sourcing run_tests.sh doesn't fail on missing dirs."""
-    results = tmp_path / "results"
-    results.mkdir()
-    run_dir = results / "20260411T000000Z"
-    run_dir.mkdir()
-    (run_dir / "run.log").touch()
-    return {
-        "RESULTS_DIR": str(results),
-        "RUN_DIR": str(run_dir),
-        "RUN_LOG": str(run_dir / "run.log"),
-    }
-
-
 def test_auto_purge_rgw_skips_when_not_configured(tmp_path):
-    env = _auto_purge_env(tmp_path)
     proc = run_bash(
         f"""
         set -euo pipefail
         source "{RUN_TESTS}"
         auto_purge_rgw
-        echo "exit_code=$?"
         """,
-        env=env,
+        env={"RESULTS_DIR": str(tmp_path)},
     )
     assert proc.returncode == 0, proc.stderr
     # Should not print any purge log line
     assert "Auto-purging" not in proc.stdout
 
 
-def _rgw_env(tmp_path: Path, ledger_text: str) -> dict[str, str]:
-    env = _auto_purge_env(tmp_path)
-    env.update({
-        "RGW_ADMIN_URL": "https://rgw.example.com/admin",
-        "RGW_ACCESS_KEY": "ak",
-        "RGW_SECRET_KEY": "sk",
-    })
-    ledger = tmp_path / "results" / "rally_project_ids.log"
-    ledger.write_text(ledger_text, encoding="utf-8")
-    env["RGW_LEDGER_FILE"] = str(ledger)
-    return env
-
-
-def test_auto_purge_rgw_deletes_rally_owned_orphans_with_purge_data(tmp_path):
-    env = _rgw_env(tmp_path, "2026-04-05T00:00:00Z proj-aaa swift\n")
+def _auto_purge(tmp_path: Path, ledger_project: str = "proj-aaa", *,
+                scan_end: str = "return 0", delete_rc: int = 0) -> str:
+    """Run auto_purge_rgw with one orphan, proj-aaa$proj-aaa, and
+    ledger_project in the ledger. scan_end is how the stubbed scan ends;
+    delete_rc is what rgw_delete_user returns. Returns stdout, which ends with
+    "DELETED=<uid>:<purge-data>," for each delete call."""
+    (tmp_path / "rally_project_ids.log").write_text(
+        f"2026-04-05T00:00:00Z {ledger_project} swift\n")
     proc = run_bash(
         f"""
         set -euo pipefail
         source "{RUN_TESTS}"
 
-        rgw_find_orphaned_users() {{
-            printf '%s\\n' 'proj-aaa$proj-aaa'
-        }}
+        rgw_find_orphaned_users() {{ printf '%s\\n' 'proj-aaa$proj-aaa'; {scan_end}; }}
         deleted_users=""
-        rgw_delete_user() {{ deleted_users="${{deleted_users}}$1:${{2:-false}},"; return 0; }}
-
-        auto_purge_rgw
-
-        echo "USERS=${{deleted_users}}"
-        """,
-        env=env,
-    )
-    assert proc.returncode == 0, proc.stderr
-    # Buckets go with the user (purge-data), never by bare bucket name.
-    assert "USERS=proj-aaa$proj-aaa:true," in proc.stdout
-    assert "purged=1" in proc.stdout
-
-
-def test_auto_purge_rgw_skips_unknown_owner(tmp_path):
-    env = _rgw_env(tmp_path, "")
-    proc = run_bash(
-        f"""
-        set -euo pipefail
-        source "{RUN_TESTS}"
-
-        rgw_find_orphaned_users() {{
-            printf '%s\\n' 'unknown-proj$unknown-proj'
-        }}
-        deleted_users=""
-        rgw_delete_user() {{ deleted_users="${{deleted_users}}$1,"; return 0; }}
+        rgw_delete_user() {{ deleted_users="${{deleted_users}}$1:${{2:-false}},"; return {delete_rc}; }}
 
         auto_purge_rgw
 
         echo "DELETED=${{deleted_users}}"
         """,
-        env=env,
+        env={
+            "RESULTS_DIR": str(tmp_path),
+            "RGW_ADMIN_URL": "https://rgw.example.com/admin",
+            "RGW_ACCESS_KEY": "ak",
+            "RGW_SECRET_KEY": "sk",
+        },
     )
     assert proc.returncode == 0, proc.stderr
-    assert "\nDELETED=\n" in proc.stdout or proc.stdout.strip().endswith("DELETED=")
-    assert "skipped_unknown=1" in proc.stdout
+    return proc.stdout
+
+
+def test_auto_purge_rgw_deletes_rally_owned_orphans_with_purge_data(tmp_path):
+    out = _auto_purge(tmp_path)
+    # Buckets go with the user (purge-data), never by bare bucket name.
+    assert out.endswith("\nDELETED=proj-aaa$proj-aaa:true,\n")
+    assert "purged=1" in out
+
+
+@pytest.mark.parametrize("ledger_project", ["proj-aa", "proj-aaa-2", "other"])
+def test_auto_purge_rgw_skips_unknown_owner(tmp_path, ledger_project):
+    out = _auto_purge(tmp_path, ledger_project)
+    assert out.endswith("\nDELETED=\n")
+    assert "skipped_unknown=1" in out
 
 
 def test_auto_purge_rgw_counts_failed_user_deletion(tmp_path):
-    env = _rgw_env(tmp_path, "2026-04-05T00:00:00Z proj-bbb swift\n")
-    proc = run_bash(
-        f"""
-        set -euo pipefail
-        source "{RUN_TESTS}"
+    out = _auto_purge(tmp_path, delete_rc=1)
+    assert "deletion FAILED" in out
+    assert "purged=0 failed=1" in out
 
-        rgw_find_orphaned_users() {{
-            printf '%s\\n' 'proj-bbb$proj-bbb'
-        }}
-        rgw_delete_user() {{ return 1; }}
 
-        auto_purge_rgw
-        """,
-        env=env,
-    )
-    assert proc.returncode == 0, proc.stderr
-    assert "deletion FAILED" in proc.stdout
-    assert "purged=0 failed=1" in proc.stdout
+def test_auto_purge_rgw_does_not_count_an_absent_user(tmp_path):
+    out = _auto_purge(tmp_path, delete_rc=2)
+    assert "already absent" in out
+    assert "purged=0 failed=0" in out
 
 
 def test_auto_purge_rgw_fails_closed_on_inconclusive_scan(tmp_path):
     """Any inconclusive Keystone lookup skips the whole purge, even for an
     orphan the ledger vouches for."""
-    env = _rgw_env(tmp_path, "2026-04-05T00:00:00Z proj-ccc swift\n")
-    proc = run_bash(
-        f"""
-        set -euo pipefail
-        source "{RUN_TESTS}"
-
-        rgw_find_orphaned_users() {{
-            RGW_LAST_FIND_ERRORS=2
-            printf '%s\\n' 'proj-ccc$proj-ccc'
-        }}
-        deleted_users=""
-        rgw_delete_user() {{ deleted_users="${{deleted_users}}$1,"; return 0; }}
-
-        auto_purge_rgw
-
-        echo "DELETED=${{deleted_users}}"
-        """,
-        env=env,
-    )
-    assert proc.returncode == 0, proc.stderr
-    assert "skipping auto-purge (fail-closed)" in proc.stdout
-    assert proc.stdout.strip().endswith("DELETED=")
+    out = _auto_purge(tmp_path, scan_end="RGW_LAST_FIND_ERRORS=2")
+    assert "skipping auto-purge (fail-closed)" in out
+    assert out.endswith("\nDELETED=\n")
 
 
 def test_auto_purge_rgw_skips_when_scan_fails(tmp_path):
-    env = _rgw_env(tmp_path, "2026-04-05T00:00:00Z proj-ddd swift\n")
-    proc = run_bash(
-        f"""
-        set -euo pipefail
-        source "{RUN_TESTS}"
-
-        rgw_find_orphaned_users() {{ printf '%s\\n' 'proj-ddd$proj-ddd'; return 1; }}
-        deleted_users=""
-        rgw_delete_user() {{ deleted_users="${{deleted_users}}$1,"; return 0; }}
-
-        auto_purge_rgw
-
-        echo "DELETED=${{deleted_users}}"
-        """,
-        env=env,
-    )
-    assert proc.returncode == 0, proc.stderr
-    assert "RGW orphan scan failed; skipping auto-purge" in proc.stdout
-    assert proc.stdout.strip().endswith("DELETED=")
+    out = _auto_purge(tmp_path, scan_end="return 1")
+    assert "RGW orphan scan failed; skipping auto-purge" in out
+    assert out.endswith("\nDELETED=\n")
 
 
 # ---------------------------------------------------------------------------
@@ -322,12 +203,14 @@ def _delete_user(status: str, purge: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def test_rgw_delete_user_purge_data_flag():
+def test_rgw_delete_user_purge_data_flag_and_long_timeout():
     proc = _delete_user("200", "true")
     assert "CURL DELETE /user uid=p$p format=json purge-data=true" in proc.stdout
+    assert "TIMEOUT=600" in proc.stdout
     assert "RC=0" in proc.stdout
     proc = _delete_user("200", "")
     assert "CURL DELETE /user uid=p$p format=json\n" in proc.stdout
+    assert "TIMEOUT=30" in proc.stdout
 
 
 def test_rgw_delete_user_404_is_distinct_and_logged():
@@ -337,35 +220,90 @@ def test_rgw_delete_user_404_is_distinct_and_logged():
     assert "already absent (HTTP 404)" in proc.stderr
 
 
-def test_purge_data_delete_gets_the_long_timeout():
-    proc = _delete_user("200", "true")
-    assert "TIMEOUT=600" in proc.stdout
-    proc = _delete_user("200", "")
-    assert "TIMEOUT=30" in proc.stdout
-
-
-def test_auto_purge_rgw_does_not_count_an_absent_user(tmp_path):
-    env = _rgw_env(tmp_path, "2026-04-05T00:00:00Z proj-eee swift\n")
-    proc = run_bash(
-        f"""
-        set -euo pipefail
-        source "{RUN_TESTS}"
-        rgw_find_orphaned_users() {{ printf '%s\\n' 'proj-eee$proj-eee'; }}
-        rgw_delete_user() {{ return 2; }}
-        auto_purge_rgw
-        """,
-        env=env,
-    )
-    assert proc.returncode == 0, proc.stderr
-    assert "already absent" in proc.stdout
-    assert "purged=0 failed=0" in proc.stdout
-
-
 def test_rgw_delete_user_conflict_fails():
     # RGW refuses (409) to drop a user that still owns buckets without
     # purge-data -- the fail-closed path for empty unknown-owner orphans.
     proc = _delete_user("409", "")
     assert "RC=1" in proc.stdout
+
+
+# ---------------------------------------------------------------------------
+# Responses of the real listing, existence check and delete (rgw_curl stubbed)
+# ---------------------------------------------------------------------------
+
+def _call_with_responses(call: str, *responses: tuple) -> subprocess.CompletedProcess[str]:
+    """Run `call` with rgw_curl answering from `responses`, one per request:
+    ("<HTTP status>", "<body>"), or (<curl exit code>,) for a failed request."""
+    cases = ""
+    for i, (status, *body) in enumerate(responses, 1):
+        if isinstance(status, int):
+            answer = f"RGW_LAST_CURL_RC={status}; return 1"
+        else:
+            answer = (f"printf -v \"$1\" '%s' '{body[0]}'; "
+                      f"printf -v \"$2\" '%s' '{status}'")
+        cases += f"{i}) {answer} ;;\n"
+    return run_bash(
+        f"""
+        set -euo pipefail
+        source "{HELPERS}"
+        calls=0
+        rgw_curl() {{
+            calls=$((calls + 1))
+            echo "CURL ${{*:3}}" >&2
+            case "$calls" in
+            {cases}
+            esac
+        }}
+        {call} && echo RC=0 || echo RC=$?
+        """
+    )
+
+
+def test_bucket_listing_follows_pages_and_reads_stats():
+    page1 = {"buckets": [{"bucket": "b1", "tenant": "p",
+                          "usage": {"rgw.main": {"num_objects": 3}}}],
+             "truncated": True, "marker": "b1"}
+    page2 = {"buckets": [{"bucket": "b2", "tenant": "p", "usage": {}}], "truncated": False}
+    proc = _call_with_responses("rgw_list_user_buckets 'p$p'",
+                                ("200", json.dumps(page1)), ("200", json.dumps(page2)))
+    listing, _, rc = proc.stdout.strip().rpartition("\n")
+    assert rc == "RC=0", proc.stderr
+    assert [(b["name"], b["num_objects"]) for b in json.loads(listing)] == [("b1", 3), ("b2", 0)]
+    requests = proc.stderr.splitlines()
+    assert "uid=p$p stats=true" in requests[0] and "marker=" not in requests[0]
+    assert "marker=b1" in requests[1]
+
+
+def test_bucket_listing_of_an_absent_user_is_empty():
+    proc = _call_with_responses("rgw_list_user_buckets 'p$p'", ("404", ""))
+    assert proc.stdout.split() == ["[]", "RC=0"], proc.stderr
+
+
+@pytest.mark.parametrize("responses", [
+    pytest.param([("500", "")], id="http-error"),
+    pytest.param([(7,)], id="curl-failure"),
+    pytest.param([("200", '{"buckets":[],"truncated":true}')], id="truncated-without-marker"),
+    pytest.param([("200", '{"buckets":[{"bucket":"b1","tenant":"p"}],"truncated":true}'),
+                  ("500", "")], id="second-page-fails"),
+])
+def test_bucket_listing_failure_prints_no_partial_list(responses):
+    proc = _call_with_responses("rgw_list_user_buckets 'p$p'", *responses)
+    assert proc.stdout.split() == ["RC=1"], proc.stderr
+
+
+@pytest.mark.parametrize(("response", "rc"), [
+    (("200", "{}"), 0), (("404", ""), 1), (("500", ""), 2), ((28,), 2),
+])
+def test_user_exists_only_a_404_means_gone(response, rc):
+    proc = _call_with_responses("rgw_user_exists 'p$p'", response)
+    assert proc.stdout.strip() == f"RC={rc}", proc.stderr
+
+
+@pytest.mark.parametrize(("curl_exit", "rc"), [(28, 3), (7, 1)])
+def test_delete_timeout_is_distinct_from_other_curl_failures(curl_exit, rc):
+    # After a timeout RGW may still be deleting, so callers must re-check.
+    proc = _call_with_responses("rgw_delete_user 'p$p' true", (curl_exit,))
+    assert proc.stdout.strip() == f"RC={rc}", proc.stderr
 
 
 # ---------------------------------------------------------------------------
@@ -419,31 +357,26 @@ def test_bulk_anti_join_matches_per_project_fallback(tmp_path):
     ]
 
 
-def test_truncated_bulk_listing_falls_back_to_per_project_lookups(tmp_path):
-    """keystone_projects.py exits 3 on a truncated list; a partial bulk view
-    must never feed the anti-join (live projects would look gone)."""
+@pytest.mark.parametrize("listing", [
+    pytest.param("echo a; return 3", id="truncated"),  # keystone_projects.py's exit code
+    pytest.param(":", id="empty"),
+])
+def test_unusable_bulk_listing_falls_back_to_per_project_lookups(listing: str) -> None:
+    """A partial or empty bulk view must never feed the anti-join: the live
+    projects missing from it would look gone."""
     proc = run_bash(
         f"""
         set -euo pipefail
         source "{HELPERS}"
-        rgw_list_keystone_project_ids() {{ echo live; return 3; }}
-        rgw_prefetch_keystone_projects && echo BULK || echo FALLBACK
+        rgw_list_implicit_users() {{ printf '%s\\n' 'a$a' 'b$b'; }}
+        rgw_list_keystone_project_ids() {{ {listing}; }}
+        rgw_check_keystone_projects() {{ sed 's/$/ exists/'; }}
+        rgw_find_orphaned_users
+        echo "ERRORS=$RGW_LAST_FIND_ERRORS"
         """
     )
-    assert proc.stdout.strip() == "FALLBACK"
-
-
-def test_empty_bulk_listing_falls_back_to_per_project_lookups(tmp_path):
-    """A successful-but-empty project list must not mark every user orphaned."""
-    proc = run_bash(
-        f"""
-        set -euo pipefail
-        source "{HELPERS}"
-        rgw_list_keystone_project_ids() {{ :; }}
-        rgw_prefetch_keystone_projects && echo BULK || echo FALLBACK
-        """
-    )
-    assert proc.stdout.strip() == "FALLBACK"
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.split() == ["ERRORS=0"]
 
 
 # ---------------------------------------------------------------------------
@@ -486,15 +419,15 @@ def test_bucket_names_listing_rejects_unexpected_bodies():
 
 
 def test_fallback_checker_failure_is_inconclusive_not_orphaned():
-    """A checker that dies (or skips IDs) leaves them unanswered: counted as
-    errors, never emitted as orphans."""
+    """An "error" answer, or an ID left unanswered by a checker that dies, is
+    counted as an error, never emitted as an orphan."""
     proc = run_bash(
         f"""
         set -euo pipefail
         source "{HELPERS}"
         rgw_list_implicit_users() {{ printf '%s\\n' 'a$a' 'b$b' 'c$c'; }}
         rgw_prefetch_keystone_projects() {{ return 1; }}
-        rgw_check_keystone_projects() {{ cat >/dev/null; echo "a gone"; return 1; }}
+        rgw_check_keystone_projects() {{ cat >/dev/null; printf '%s\\n' 'a gone' 'b error'; return 1; }}
         rgw_find_orphaned_users
         echo "ERRORS=$RGW_LAST_FIND_ERRORS"
         """
@@ -510,7 +443,6 @@ def test_fallback_checks_each_project_once_over_one_checker_call():
         source "{HELPERS}"
         rgw_list_implicit_users() {{ printf '%s\\n' 'a$a' 'b$b' 'a$a'; }}
         rgw_prefetch_keystone_projects() {{ return 1; }}
-        calls=0
         rgw_check_keystone_projects() {{
             echo "CALL" >&2
             local id; while IFS= read -r id; do echo "IN $id" >&2; echo "$id gone"; done

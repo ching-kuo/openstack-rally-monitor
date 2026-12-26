@@ -1,8 +1,7 @@
 /* ==============================================================================
    Rally OpenStack Monitor - Dashboard Styles (2/3: service cards, charts,
-   cleanup). Loaded after style.css and before overlays.css (index.html). The
-   split is by section and every rule that overrides another still comes after
-   it, so the cascade is unchanged.
+   cleanup). Must load after style.css and before overlays.css (index.html):
+   later rules override earlier ones across the three files.
    ============================================================================== */
 
 /* --- Service Cards --- */

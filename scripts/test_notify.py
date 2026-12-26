@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from datetime import datetime
 from pathlib import Path
 from typing import Callable, NamedTuple
 
@@ -135,9 +136,12 @@ class TestNoOp:
         assert not curl.argv.exists(), "no transition => no curl"
         assert read_state(tmp_path) == expected_state
 
-    def test_invalid_status_argument_rejected(self, tmp_path: Path) -> None:
-        result = run_notify(tmp_path, "bogus", webhook_url=SECRET_URL)
+    def test_invalid_status_argument_rejected(self, tmp_path: Path, curl: CurlShim) -> None:
+        result = run_notify(tmp_path, "bogus", bin_dir=curl.bin_dir, webhook_url=SECRET_URL)
         assert result.returncode != 0
+        assert "invalid status 'bogus'" in result.stdout
+        assert not curl.argv.exists()
+        assert read_state(tmp_path) is None
 
 
 # ---------------------------------------------------------------------------
@@ -195,8 +199,7 @@ class TestPayload:
         assert sent["dashboard_url"] == "https://dash.example"
         # failed_services = every non-passed service (failed + skipped).
         assert set(sent["failed_services"]) == {"nova", "swift"}
-        # timestamp is ISO-8601 UTC-ish.
-        assert sent["timestamp"].endswith("Z")
+        datetime.strptime(sent["timestamp"], "%Y-%m-%dT%H:%M:%SZ")  # raises on any other form
 
     def test_dashboard_url_omitted_when_unset(self, tmp_path: Path, curl: CurlShim) -> None:
         write_summary(tmp_path, {"services": {"nova": {"status": "failed"}}})
@@ -221,33 +224,24 @@ class TestPayload:
         # No summary file written.
         result = run_notify(tmp_path, "failed", bin_dir=curl.bin_dir, webhook_url=SECRET_URL)
         assert result.returncode == 0, result.stderr
-        assert curl.argv.exists()
         sent = payload(curl)
         assert sent["failed_services"] == []
         assert sent["error"] is None
 
-    def test_slack_format_wraps_text(self, tmp_path: Path, curl: CurlShim) -> None:
+    @pytest.mark.parametrize(("notify_format", "key"), [("slack", "text"), ("discord", "content")])
+    def test_chat_format_wraps_the_message(
+        self, tmp_path: Path, curl: CurlShim, notify_format: str, key: str,
+    ) -> None:
         write_summary(tmp_path, {
             "services": {"nova": {"status": "failed"}, "keystone": {"status": "passed"}},
         })
         run_notify(
             tmp_path, "failed", bin_dir=curl.bin_dir, webhook_url=SECRET_URL,
-            notify_format="slack",
+            notify_format=notify_format,
         )
         sent = payload(curl)
-        assert list(sent.keys()) == ["text"]
-        assert isinstance(sent["text"], str)
-        assert "nova" in sent["text"]
-
-    def test_discord_format_wraps_content(self, tmp_path: Path, curl: CurlShim) -> None:
-        write_summary(tmp_path, {"services": {"nova": {"status": "failed"}}})
-        run_notify(
-            tmp_path, "failed", bin_dir=curl.bin_dir, webhook_url=SECRET_URL,
-            notify_format="discord",
-        )
-        sent = payload(curl)
-        assert list(sent.keys()) == ["content"]
-        assert isinstance(sent["content"], str)
+        assert list(sent.keys()) == [key]
+        assert "nova" in sent[key]
 
     def test_slack_recovery_message_is_human_readable(
         self, tmp_path: Path, curl: CurlShim,

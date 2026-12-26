@@ -131,8 +131,7 @@ def test_roving_tab_stop_and_edge_tooltips():
         " edges(9, [0, 3, 4, 5, 7, 8]), tooltipEdgeClass(0, 1)]));"
     )
     # Left half anchors left, right half right, the exact middle centres: with
-    # tooltips capped at half the viewport (style.css) none can overflow. Run 8
-    # of 9 used to centre (below the old 85% band) and clip on a 400px phone.
+    # tooltips capped at half the viewport (style.css) none can overflow.
     assert out == [
         [-1, -1, 0],
         [-1, 0, -1],

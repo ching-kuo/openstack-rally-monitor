@@ -2,9 +2,9 @@
 # requirements.txt`). Versions are not pinned here: docker/requirements.in is
 # the single source of the exact pins, and the constraint below takes every
 # version (and SHA-256 hash) from the image's hashed lock, so local dev runs
-# exactly what the image ships. Because that lock carries hashes, pip runs this
-# install in --require-hashes mode.
+# the versions the image ships (minus gunicorn, which only the image uses).
+# Because that lock carries hashes, pip runs this install in --require-hashes
+# mode.
 -c ../docker/requirements.txt
 flask
 prometheus-client
-gunicorn

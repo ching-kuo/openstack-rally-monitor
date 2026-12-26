@@ -16,7 +16,6 @@ env/
 
 # Test results and runtime data
 /results/
-/tmp/rally-results/
 
 # Databases
 *.sqlite
@@ -24,7 +23,6 @@ env/
 
 # Logs
 *.log
-/var/log/
 
 # Python cache
 __pycache__/

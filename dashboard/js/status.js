@@ -24,7 +24,7 @@ export const RUN_TIMESTAMP_RE = /^\d{8}T\d{6}Z$/;
 // The run timestamp named by a "#run=<ts>" location hash, or null when the hash
 // is absent or does not name a real run timestamp.
 export function parseRunHash(hash) {
-  const m = /^#run=(.*)$/.exec(hash || "");
+  const m = /^#run=(.*)$/.exec(hash);
   return m && RUN_TIMESTAMP_RE.test(m[1]) ? m[1] : null;
 }
 
@@ -68,21 +68,18 @@ export function orderedServiceUnion(items) {
   return ordered;
 }
 
-// KEEP IN SYNC with scripts/run_lib.sh::record_smoke_result,
-// scripts/announce.sh::ALL_GREEN_PREDICATE, and
+// KEEP IN SYNC with scripts/os_helpers.sh::ALL_GREEN_PREDICATE and
 // exporter/rally_exporter.py::update_metrics (testdata/run_status_cases.json).
 export function getRunStatus(runData) {
+  // A top-level error (e.g. deployment_setup_failed) fails the run whatever its
+  // services say.
+  if (runData && runData.error) return "failed";
   const services = (runData && runData.services) || {};
-  // A run with a top-level error (e.g. deployment_setup_failed) or with no
-  // service data at all is a failed run, not "All Healthy". The empty-services
-  // failure summary {timestamp, services:{}, error:...} would otherwise pass
-  // a vacuous check and render green.
-  if ((runData && runData.error) || Object.keys(services).length === 0) return "failed";
   const statuses = Object.values(services).map((s) => s && s.status);
   if (statuses.some((s) => s === "failed" || !SERVICE_STATUSES.includes(s))) return "failed";
   if (statuses.includes("pending")) return "pending";
   // "skipped" is neutral when at least one service passed; an all-skipped run
-  // is not green and classifies as "failed".
+  // or one without any service is not green and classifies as "failed".
   return statuses.includes("passed") ? "passed" : "failed";
 }
 
@@ -116,7 +113,7 @@ function positive(value) {
 // exporter/metrics_common.py::cron_spacing_seconds.
 export function runOverdue(startMs, durationSeconds, nowMs, scheduleSeconds) {
   const schedule = positive(scheduleSeconds);
-  if (!Number.isFinite(startMs) || schedule === null) return false;
+  if (schedule === null) return false;
   const duration = Math.max(0, Number(durationSeconds) || 0);
   return nowMs - (startMs + duration * 1000) > (2 * schedule + duration) * 1000;
 }
@@ -125,26 +122,25 @@ export function runOverdue(startMs, durationSeconds, nowMs, scheduleSeconds) {
 // KEEP IN SYNC with exporter/health_metrics.py::stale_after_seconds.
 export function healthStale(checkMs, nowMs, staleAfterSeconds) {
   const staleAfter = positive(staleAfterSeconds);
-  if (!Number.isFinite(checkMs) || staleAfter === null) return false;
+  if (staleAfter === null) return false;
   return nowMs - checkMs > staleAfter * 1000;
 }
 
 // Total c_rally_* context resources left behind (cleanup_metrics.json
 // context_details); the badge and the cleanup note both count it.
 export function contextLeftovers(cleanup) {
-  return Object.values((cleanup && cleanup.context_details) || {}).reduce(
+  return Object.values(cleanup.context_details || {}).reduce(
     (sum, v) => sum + toCount(v),
     0,
   );
 }
 
 // Cleanup section badge from cleanup_metrics.json, consistent with the
-// exporter's gauges: scenario orphans (rally_cleanup_failed) win, then a blind
+// exporter's gauges: scenario orphans (rally_cleanup_failure) win, then a blind
 // OpenStack or RGW scan (rally_cleanup_scan_ok / rally_rgw_scan_ok 0; a failed
 // listing reads as 0 orphans, so it must never show "OK"), then RGW orphans
 // (RallyRgwOrphanedUsers), then context leftovers (rally_context_cleanup_warning).
-export function cleanupBadge(cleanup) {
-  const c = cleanup || {};
+export function cleanupBadge(c) {
   if (toCount(c.cleanup_failed) === 1) return { text: "ISSUES", cls: "error" };
   if (c.openstack_scan_status === "error" || c.rgw_scan_status === "error") {
     return { text: "SCAN ERROR", cls: "error" };

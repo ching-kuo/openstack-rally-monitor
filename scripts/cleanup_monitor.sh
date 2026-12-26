@@ -32,12 +32,8 @@ log() {
 
 # --------------------------------------------------------------------------
 # check_resource: generic helper used by all per-resource-type checks.
-# Prints "s_count c_count errors". Every type is scanned whatever
-# RALLY_SERVICES says (cross-service orphans). A failed list call or output
-# that is not a JSON array prints "0 0 1", so the caller records a scan error
-# instead of reading the failure as zero orphans. A missing catalog endpoint
-# prints "0 0 0" (not applicable) only for a service outside RALLY_SERVICES;
-# for a monitored service it is a scan error.
+# Prints "s_count c_count errors". See os_list_rally_resources and
+# os_service_monitored (os_helpers.sh) for what counts as an error.
 # Errors travel on stdout because callers run this in a $(...) subshell.
 # Usage: check_resource <service> openstack <subcommand> [flags...]
 # --------------------------------------------------------------------------
@@ -96,11 +92,7 @@ check_rgw_cleanup() {
     orphans_file=$(mktemp)
     if ! rgw_find_orphaned_users > "${orphans_file}"; then
         RGW_SCAN_STATUS="error"
-        if [[ "${RGW_LAST_FIND_ERRORS}" -gt 0 ]]; then
-            RGW_SCAN_ERRORS="${RGW_LAST_FIND_ERRORS}"
-        else
-            RGW_SCAN_ERRORS=1
-        fi
+        RGW_SCAN_ERRORS=$((RGW_LAST_FIND_ERRORS > 0 ? RGW_LAST_FIND_ERRORS : 1))
         rm -f "${orphans_file}"
         log "RGW orphan scan failed during user enumeration"
         return 0
@@ -110,8 +102,6 @@ check_rgw_cleanup() {
 
     local uid bucket_json bucket_count object_count
     while IFS= read -r uid; do
-        [[ -n "${uid}" ]] || continue
-
         RGW_ORPHANED_USERS=$((RGW_ORPHANED_USERS + 1))
         local ownership
         ownership=$(rgw_classify_owner "${uid}")
@@ -123,7 +113,6 @@ check_rgw_cleanup() {
 
         if ! bucket_json=$(rgw_list_user_buckets "${uid}"); then
             RGW_SCAN_ERRORS=$((RGW_SCAN_ERRORS + 1))
-            RGW_SCAN_STATUS="error"
             log "RGW bucket listing failed for orphaned user ${uid}"
             continue
         fi
@@ -144,9 +133,6 @@ check_rgw_cleanup() {
     fi
 }
 
-# --------------------------------------------------------------------------
-# Main
-# --------------------------------------------------------------------------
 main() {
     log "Starting orphaned resource check..."
     exec 200>"${CLEANUP_LOCK_FILE}"
@@ -207,8 +193,7 @@ main() {
         log "No context-created (c_rally_*) orphaned resources"
     fi
 
-    CLEANUP_METRICS_TMP="${CLEANUP_METRICS_FILE}.tmp"
-    cat > "${CLEANUP_METRICS_TMP}" <<EOF
+    cat > "${CLEANUP_METRICS_FILE}.tmp" <<EOF
 {
     "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
     "cleanup_failed": ${cleanup_failed},
@@ -258,7 +243,7 @@ main() {
     }
 }
 EOF
-    mv "${CLEANUP_METRICS_TMP}" "${CLEANUP_METRICS_FILE}"
+    mv "${CLEANUP_METRICS_FILE}.tmp" "${CLEANUP_METRICS_FILE}"
 
     log "Cleanup metrics written to ${CLEANUP_METRICS_FILE}"
 

@@ -148,8 +148,7 @@
 }
 
 /* First failed-iteration error excerpt, rendered (escaped) beneath its scenario
-   row. Monospace so a truncated stack/message reads clearly; failure-tinted
-   background using the existing failure token. */
+   row. Monospace so a truncated stack/message reads clearly. */
 .scenario-error {
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     font-size: 0.72rem;
@@ -198,12 +197,9 @@
     animation: fadeInUp 0.3s ease-out;
 }
 
-/* Type-driven coloring. Each type sets a per-banner --announce-accent that
-   feeds both the left border and the type label. Background tints are
-   hardcoded rgba (decorative alpha literals, treated as not stable API per
-   CLAUDE.md) because rgba() cannot interpolate a custom property. The visible
-   [TYPE] label is the redundant non-color signal that disambiguates the
-   banner for color-vision-deficient operators. */
+/* Type-driven coloring. The tints are literals because rgba() cannot take a hex
+   token. The visible [TYPE] label is the non-color signal for
+   color-vision-deficient operators. */
 .announcement-banner.type-incident {
     --announce-accent: var(--color-failure);
     background: rgba(239, 68, 68, 0.06);
@@ -228,7 +224,6 @@
     font-size: 0.65rem;
     font-weight: 700;
     letter-spacing: 0.08em;
-    text-transform: uppercase;
     margin-right: 0.6rem;
     padding: 0.1rem 0.45rem;
     border-radius: var(--radius-sm);
@@ -259,7 +254,6 @@
     font-size: 0.75rem;
     color: var(--color-text-secondary);
     padding: 0.2rem 0;
-    list-style: revert;
 }
 
 .announcement-banner details > summary:focus-visible {
@@ -302,7 +296,7 @@
 }
 
 .update-row .update-ts {
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     color: var(--color-text-muted);
     font-size: 0.7rem;
     white-space: nowrap;
@@ -412,14 +406,6 @@
         flex-direction: column;
         gap: 0.75rem;
         text-align: center;
-    }
-
-    .header-left {
-        justify-content: center;
-    }
-
-    .header-right {
-        justify-content: center;
     }
 
     section {

@@ -60,7 +60,8 @@ for path in "${RESULTS_DIR}"/*; do
         rm -f "${path}.repair.$$"
         log "WARNING: ${path} is not writable by $(id -un) and could not be replaced"
         _stuck=1
-    # Run directories only: branding/ may be a documented read-only bind mount.
+    # Run directories only (KEEP IN SYNC with backfill_reports.sh's TS_RE):
+    # branding/ may be a documented read-only bind mount.
     elif [[ -d "${path}" && "$(basename "${path}")" =~ ^[0-9]{8}T[0-9]{6}Z$ ]]; then
         log "WARNING: ${path} is not writable by $(id -un); it cannot be pruned or updated"
         _stuck=1
@@ -71,7 +72,6 @@ if (( _stuck )); then
     log "WARNING: fix once from the host (CAP_CHOWN is dropped inside this container):"
     log "  docker run --rm -v <rally-results volume>:/results busybox chown -R $(id -u):0 /results"
 fi
-unset _stuck
 
 # Run a producer command and publish its stdout as ${RESULTS_DIR}/<name>:
 #   publish_json <name> <command> [args...]
@@ -82,9 +82,6 @@ unset _stuck
 # must not stop the container. A directory, or a symlink, squatting on the
 # name or on its .tmp is removed first: `mv` onto a directory (or a symlink to
 # one) drops the file INSIDE it, and the dashboard would then 404 the name.
-# This runs as rally, which owns RESULTS_DIR, so it can replace whatever rally
-# left there. (GNU `mv -T` would refuse instead of replacing; it is also
-# missing from the BSD mv used in local development.)
 publish_json() {
     local name="$1" dest="${RESULTS_DIR}/$1" path
     shift
@@ -173,7 +170,6 @@ if publish_json dashboard_config.json \
           health_stale_after_seconds: $stale}'; then
     log "Wrote dashboard_config.json (run every ${_schedule_s}s, health every ${_health_s}s, stale after ${_stale_s}s)"
 fi
-unset _schedule_s _health_s _timeout_s _stale_s
 
 # Reset run-progress state to idle on EVERY boot (not just when missing). A run
 # that was SIGKILL'd by a container stop/crash would have left state="running"

@@ -8,17 +8,14 @@ set -euo pipefail
 
 RESULTS_DIR="${RESULTS_DIR:-/results}"
 RALLY_CONFIG_DIR="${RALLY_CONFIG_DIR:-/rally/config}"
-RETENTION_DAYS="${RALLY_RESULTS_RETENTION_DAYS:-7}"
-# The RGW provenance ledger is pruned on its OWN, longer window -- see
-# prune_rally_project_ledger for the rationale.
-PROVENANCE_RETENTION_DAYS="${PROVENANCE_RETENTION_DAYS:-90}"
+RALLY_NOVA_FLAVOR="${RALLY_NOVA_FLAVOR:-m1.tiny}"
+RALLY_NOVA_IMAGE="${RALLY_NOVA_IMAGE:-cirros-0.6.2-x86_64-disk}"
 TIMESTAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 RUN_DIR="${RESULTS_DIR}/${TIMESTAMP}"
 SUMMARY_FILE="${RESULTS_DIR}/latest_summary.json"
 RUN_STATE_FILE="${RESULTS_DIR}/run_state.json"
 RALLY_PROJECT_LEDGER_FILE="${RESULTS_DIR}/rally_project_ids.log"
 SMOKE_HISTORY_FILE="${RESULTS_DIR}/smoke_history.json"
-UPTIME_WINDOW_DAYS="${UPTIME_WINDOW_DAYS:-30}"
 RUN_LOG="${RUN_DIR}/run.log"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -43,18 +40,20 @@ log() {
 }
 
 # A malformed value ("30d") would otherwise break find -mtime, date -d and
-# jq --argjson mid-run; the entrypoint already refuses one at boot, this
+# jq --argjson mid-run; the entrypoint already corrects one at boot, this
 # covers direct invocations.
-RETENTION_DAYS=$(or_default normalize_retention_days "${RETENTION_DAYS}" 7 RALLY_RESULTS_RETENTION_DAYS)
-PROVENANCE_RETENTION_DAYS=$(or_default normalize_provenance_days "${PROVENANCE_RETENTION_DAYS}" 90 PROVENANCE_RETENTION_DAYS)
-UPTIME_WINDOW_DAYS=$(or_default normalize_days "${UPTIME_WINDOW_DAYS}" 30 UPTIME_WINDOW_DAYS)
+RETENTION_DAYS=$(or_default normalize_retention_days "${RALLY_RESULTS_RETENTION_DAYS-}" 7 RALLY_RESULTS_RETENTION_DAYS)
+# The RGW provenance ledger is pruned on its OWN, longer window -- see
+# prune_rally_project_ledger for the rationale.
+PROVENANCE_RETENTION_DAYS=$(or_default normalize_provenance_days "${PROVENANCE_RETENTION_DAYS-}" 90 PROVENANCE_RETENTION_DAYS)
+UPTIME_WINDOW_DAYS=$(or_default normalize_days "${UPTIME_WINDOW_DAYS-}" 30 UPTIME_WINDOW_DAYS)
 
 source "${SCRIPT_DIR}/rgw_helpers.sh"
 # Summary, ledger, publish, prune, run-state and abort helpers.
 source "${SCRIPT_DIR}/run_lib.sh"
 
 # --------------------------------------------------------------------------
-# 0. Log environment for debugging (passwords redacted)
+# Log environment for debugging (passwords redacted)
 # --------------------------------------------------------------------------
 log_environment() {
     log "--- Environment ---"
@@ -68,16 +67,15 @@ log_environment() {
     log "  OS_REGION_NAME=${OS_REGION_NAME:-<not set>}"
     log "  RALLY_CONFIG_DIR=${RALLY_CONFIG_DIR}"
     log "  RESULTS_DIR=${RESULTS_DIR}"
-    log "  RALLY_NOVA_FLAVOR=${RALLY_NOVA_FLAVOR:-m1.tiny}"
-    log "  RALLY_NOVA_IMAGE=${RALLY_NOVA_IMAGE:-cirros-0.6.2-x86_64-disk}"
+    log "  RALLY_NOVA_FLAVOR=${RALLY_NOVA_FLAVOR}"
+    log "  RALLY_NOVA_IMAGE=${RALLY_NOVA_IMAGE}"
     log "  RALLY_DEBUG=${RALLY_DEBUG:-false}"
     log "-------------------"
 }
 
 # Provenance tracker (rally_project_tracker.py), one per service task: one
-# long-lived process with one openstacksdk session instead of spawning
-# `openstack project list` (a fresh interpreter + token) every 5s; see the
-# script's docstring for the snapshot / poll / final-poll / ledger semantics.
+# long-lived process with one openstacksdk session; see the script's docstring
+# for the snapshot / poll / final-poll / ledger semantics.
 #
 # TRACKER_PID is set only while the tracker is our running child: it is
 # cleared as soon as the tracker is known to have exited (and been reaped),
@@ -174,7 +172,7 @@ stop_project_tracker() {
 }
 
 # --------------------------------------------------------------------------
-# 1. Ensure deployment is registered
+# Ensure deployment is registered
 # --------------------------------------------------------------------------
 setup_deployment() {
     log "Setting up Rally deployment..."
@@ -198,7 +196,6 @@ setup_deployment() {
         log "Deployment 'openstack-monitor' already exists"
     fi
 
-    # Use the deployment
     log "Activating deployment..."
     if ! rally deployment use "openstack-monitor" >> "${deploy_log}" 2>&1; then
         log "ERROR: Failed to activate deployment. Details:"
@@ -206,7 +203,6 @@ setup_deployment() {
         return 1
     fi
 
-    # Check the deployment
     log "Checking deployment connectivity..."
     if ! rally deployment check >> "${deploy_log}" 2>&1; then
         log "WARNING: Deployment check reported issues. Details:"
@@ -224,15 +220,15 @@ setup_deployment() {
 }
 
 # --------------------------------------------------------------------------
-# 2. Run scenarios for each service
+# Run scenarios for each service
 # --------------------------------------------------------------------------
 write_task_args() {
     local target="$1"
     local temporary="${target}.tmp"
 
     if ! jq -n \
-        --arg flavor "${RALLY_NOVA_FLAVOR:-m1.tiny}" \
-        --arg image "${RALLY_NOVA_IMAGE:-cirros-0.6.2-x86_64-disk}" \
+        --arg flavor "${RALLY_NOVA_FLAVOR}" \
+        --arg image "${RALLY_NOVA_IMAGE}" \
         --arg auth_url "${OS_AUTH_URL:-}" \
         '{
             env: {
@@ -293,12 +289,10 @@ run_service_tests() {
         log "  ${service}: Rally task command exited with code ${task_rc}"
     fi
 
-    # Log task output for debugging
-    if [[ -f "${log_file}" ]] && [[ -s "${log_file}" ]]; then
+    if [[ -s "${log_file}" ]]; then
         local lines
         lines=$(wc -l < "${log_file}")
         log "  ${service}: task log has ${lines} lines (see ${log_file})"
-        # Log last 10 lines as a quick summary
         log "  --- ${service} task log (last 10 lines) ---"
         tail -10 "${log_file}" | while IFS= read -r line; do log "    ${line}"; done
         log "  --- end ---"
@@ -323,10 +317,8 @@ run_service_tests() {
     fi
 
     if [[ -n "${task_uuid}" ]]; then
-        # Export JSON results
         rally task results "${task_uuid}" > "${result_file}" 2>/dev/null || true
 
-        # Get task status
         local status
         status=$(rally task status "${task_uuid}" 2>/dev/null | awk '{print $NF}') || status="unknown"
 
@@ -348,10 +340,7 @@ run_service_tests() {
     fi
 
     # Render the self-contained, dashboard-themed HTML report from the JSON
-    # results. Replaces `rally task report`, whose AngularJS page pulled
-    # d3/nvd3/Angular from public CDNs (breaking offline and forcing a
-    # relaxed CSP/sandbox in serve.py) and never matched the dashboard.
-    # render_report.py is best-effort: a malformed/empty/missing result file
+    # results. render_report.py is best-effort: a malformed/empty/missing result file
     # still yields a valid empty-state report so the dashboard link never 404s.
     # On a failed start, --error-code/--error carry the same code and task-log
     # tail build_summary records, so the report explains the failure (empty
@@ -362,7 +351,7 @@ run_service_tests() {
 }
 
 # --------------------------------------------------------------------------
-# 6. Notify cleanup monitor
+# Notify cleanup monitor
 # --------------------------------------------------------------------------
 check_cleanup() {
     log "Running cleanup monitor..."
@@ -396,14 +385,11 @@ main() {
 
     mkdir -p "${RUN_DIR}"
 
-    # Initialize run log
     touch "${RUN_LOG}"
     log "Run log: ${RUN_LOG}"
 
-    # Log environment for debugging
     log_environment
 
-    # Setup deployment
     setup_deployment || {
         log "FATAL: Cannot set up deployment, aborting."
         log "HINT: Check ${RUN_DIR}/deployment.log for detailed error output."
@@ -420,29 +406,18 @@ main() {
         abort_run task_args_write_failed "could not write ${task_args_file}"
     fi
 
-    # Run all service tests
     for service in "${SERVICES[@]}"; do
         run_service_tests "${service}" "${task_args_file}" || true
     done
 
-    # Build summary
     build_summary
 
-    # Record the run outcome in the rolling uptime ledger
     record_smoke_result
 
-    # Fire a transition notification (no-op unless NOTIFY_WEBHOOK_URL is set and
-    # the status actually changed since the last notification). `|| true` so a
-    # webhook failure never affects the run result.
     /scripts/notify.sh "${RUN_SMOKE_STATUS}" || true
 
     # Auto-clear incident-type announcements when the run is unambiguously
-    # all-green. The deployment_setup_failed path in setup_deployment's failure
-    # branch already exits 1 before reaching here, so the empty-services guard
-    # in ALL_GREEN_PREDICATE inside announce.sh primarily protects direct
-    # `docker exec` invocations against a stale latest_summary.json — not the
-    # normal cron flow. It also stays load-bearing if a future refactor
-    # removes the early exit.
+    # all-green.
     /scripts/announce.sh auto-clear-if-all-green --summary-file "${SUMMARY_FILE}" || true
 
     # Auto-purge rally-owned RGW orphans before writing cleanup metrics so
@@ -450,7 +425,6 @@ main() {
     # (auto_purge_rgw lives in rgw_helpers.sh.)
     auto_purge_rgw
 
-    # Check cleanup
     check_cleanup
 
     # Fold cleanup metrics into the run's summary so history.json carries

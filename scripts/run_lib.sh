@@ -23,7 +23,7 @@ log_tail() {
 }
 
 # --------------------------------------------------------------------------
-# 3. Build summary JSON from all results
+# Build summary JSON from all results
 # --------------------------------------------------------------------------
 # The one definition of a service's scenario path: run_service_tests SKIPs when
 # it is absent, and build_summary maps "no results" to skipped only then.
@@ -55,7 +55,6 @@ build_summary() {
                 # Log first 5 lines of the file for debug
                 head -5 "${result_file}" | while IFS= read -r line; do log "    ${line}"; done
             else
-                # Parse Rally JSON results
                 svc_status="passed"
 
                 # Extract per-scenario metrics using Rally's actual JSON structure.
@@ -77,7 +76,6 @@ build_summary() {
                     }]
                 ' "${result_file}" 2>/dev/null) || scenarios_detail="[]"
 
-                # Aggregate metrics
                 duration=$(echo "${scenarios_detail}" | jq '[.[].duration] | add // 0' 2>/dev/null) || duration=0
                 total_iterations=$(echo "${scenarios_detail}" | jq '[.[].iterations] | add // 0' 2>/dev/null) || total_iterations=0
                 failed_iterations=$(echo "${scenarios_detail}" | jq '[.[].failures] | add // 0' 2>/dev/null) || failed_iterations=0
@@ -130,26 +128,24 @@ build_summary() {
 
     echo "${summary}" | jq '.' > "${RUN_DIR}/summary.json.tmp" && mv "${RUN_DIR}/summary.json.tmp" "${RUN_DIR}/summary.json"
 
-    # Update latest summary symlink
     cp "${RUN_DIR}/summary.json" "${SUMMARY_FILE}.tmp" && mv "${SUMMARY_FILE}.tmp" "${SUMMARY_FILE}"
     log "Summary written to ${RUN_DIR}/summary.json"
 }
 
 # --------------------------------------------------------------------------
-# 3.5 Record run outcome in the rolling smoke-test uptime ledger
+# Record run outcome in the rolling smoke-test uptime ledger
 # --------------------------------------------------------------------------
 # Kept separately from the per-run directories (which are pruned after
 # RALLY_RESULTS_RETENTION_DAYS) so uptime can cover UPTIME_WINDOW_DAYS.
 # A run counts as "passed" only when it has services, no top-level error,
 # at least one service passed, and every service is passed or skipped
-# (skipped is neutral, while an all-skipped run is not green) -- a copy of
-# ALL_GREEN_PREDICATE in announce.sh; keep the two in sync (and with
-# exporter/rally_exporter.py and dashboard/js/status.js via testdata/run_status_cases.json).
+# (skipped is neutral, while an all-skipped run is not green):
+# ALL_GREEN_PREDICATE in os_helpers.sh.
 #
 # The computed pass/fail is exported in the RUN_SMOKE_STATUS global so main()
-# can hand the same value to notify.sh without re-deriving the predicate a
-# third time (notify.sh is intentionally predicate-free; it just compares the
-# status it is given against the last-notified one).
+# can hand the same value to notify.sh without re-deriving the predicate
+# (notify.sh is intentionally predicate-free; it just compares the status it is
+# given against the last-notified one).
 RUN_SMOKE_STATUS="failed"
 # An optional $1 overrides the classification: abort_run passes "failed",
 # because if it could not replace latest_summary.json that file still holds the
@@ -157,10 +153,8 @@ RUN_SMOKE_STATUS="failed"
 record_smoke_result() {
     local status="${1:-}"
     if [[ -z "${status}" ]]; then
-        status=$(jq -r '
-            if (.services | length) > 0 and ((.error // null) == null)
-               and ([.services[].status] | any(. == "passed") and all(. == "passed" or . == "skipped"))
-            then "passed" else "failed" end' "${SUMMARY_FILE}" 2>/dev/null) || status="failed"
+        status=$(jq -r "if ${ALL_GREEN_PREDICATE} then \"passed\" else \"failed\" end" \
+            "${SUMMARY_FILE}" 2>/dev/null) || status="failed"
     fi
     RUN_SMOKE_STATUS="${status}"
 
@@ -206,20 +200,14 @@ record_smoke_result() {
 }
 
 # --------------------------------------------------------------------------
-# 4. Publish static JSON files for the dashboard
+# Publish static JSON files for the dashboard
 # --------------------------------------------------------------------------
-ensure_cleanup_metrics_file() {
-    local cleanup_file="${RESULTS_DIR}/cleanup_metrics.json"
-    # Same seed entrypoint.sh writes at boot (os_helpers.sh).
-    if seed_cleanup_metrics "${cleanup_file}"; then
-        log "Seeded missing cleanup metrics file at ${cleanup_file}"
-    fi
-}
-
 publish_dashboard_files() {
     log "Publishing dashboard static files..."
     local cleanup_file="${RESULTS_DIR}/cleanup_metrics.json"
-    ensure_cleanup_metrics_file
+    if seed_cleanup_metrics "${cleanup_file}"; then
+        log "Seeded missing cleanup metrics file at ${cleanup_file}"
+    fi
 
     # Write into the persistent results volume so files survive container restarts.
     # /dashboard/results.json and /dashboard/history.json are symlinks pointing here.
@@ -248,7 +236,7 @@ publish_dashboard_files() {
 }
 
 # --------------------------------------------------------------------------
-# 5. Prune old results beyond retention period
+# Prune old results beyond retention period
 # --------------------------------------------------------------------------
 prune_old_results() {
     log "Pruning results older than ${RETENTION_DAYS} days..."
@@ -324,11 +312,8 @@ attach_cleanup_to_summary() {
 # --------------------------------------------------------------------------
 # Surfaces "a Rally run is in progress" to the dashboard (a small pulsing chip)
 # so the multi-minute run doesn't look like a stale/hung dashboard. Written
-# atomically (tmp+mv) like every other file-drop. Only ever touched by the
-# process that HOLDS the flock: write_run_state_running is called immediately
-# after flock succeeds, and the EXIT trap is installed only after that, so the
-# flock-contention path (early `exit 0` before we own the lock) never writes
-# idle and clobbers the winning run's "running" state.
+# atomically (tmp+mv) like every other file-drop. Call these only while holding
+# the run flock (see main() in run_tests.sh).
 write_run_state_running() {
     if ! {
         printf '{"state":"running","started_at":"%s","timestamp":"%s"}\n' \
@@ -340,10 +325,9 @@ write_run_state_running() {
     fi
 }
 
-# EXIT-trap handler: flips state back to idle on normal exit, the
-# deployment_setup_failed `exit 1`, and signals. Best-effort and never fails the
-# run (the trap fires during shutdown). Safe to clobber here because we only
-# reach the trap-install point while holding the flock.
+# EXIT-trap handler: flips state back to idle on normal exit, abort_run's
+# `exit 1`, and signals. Best-effort and never fails the run (the trap fires
+# during shutdown).
 write_run_state_idle() {
     if ! {
         printf '{"state":"idle","finished_at":"%s"}\n' \
@@ -373,7 +357,6 @@ finish_run() {
     fi
     log "Total run duration: ${duration}s"
 
-    # Publish static files for the dashboard (replaces API calls)
     publish_dashboard_files
 }
 
@@ -413,8 +396,6 @@ abort_run() {
     # Publish so results.json/history.json reflect the failure instead of
     # showing the last green run.
     publish_dashboard_files || log "WARNING: publishing dashboard files failed"
-    # Fire a transition notification (no-op unless NOTIFY_WEBHOOK_URL is set
-    # and the status actually changed). Never let it affect the run.
     /scripts/notify.sh "${RUN_SMOKE_STATUS}" || true
     exit 1
 }

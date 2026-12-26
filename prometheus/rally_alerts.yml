@@ -32,9 +32,6 @@ groups:
             Then, once the listed resources are confirmed Rally-owned:
               docker exec -u rally rally-monitor /scripts/purge_orphans.sh --confirm
 
-      # -----------------------------------------------------------------------
-      # ORPHANED RESOURCE COUNT - Warning when s_rally_* resources accumulate
-      # -----------------------------------------------------------------------
       - alert: RallyOrphanedResourcesHigh
         expr: rally_orphaned_resources > 5
         for: 10m
@@ -70,9 +67,6 @@ groups:
             cleanly. Monitor for accumulation across runs.
           runbook: &purge_dry_run_runbook "docker exec -u rally rally-monitor /scripts/purge_orphans.sh  (dry run; add --confirm only after reviewing the list)"
 
-      # -----------------------------------------------------------------------
-      # RGW ORPHANS - Warning: orphaned implicit-tenant users/buckets in Ceph
-      # -----------------------------------------------------------------------
       - alert: RallyRgwOrphanedUsers
         expr: rally_rgw_orphaned_users > 0
         for: 30m
@@ -134,9 +128,6 @@ groups:
 
   - name: rally_tests
     rules:
-      # -----------------------------------------------------------------------
-      # TEST FAILURES - Warning: a Rally scenario failed
-      # -----------------------------------------------------------------------
       # Maintenance inhibition (opt-in): suppress this alert while an operator
       # has posted a maintenance-type announcement (see scripts/announce.sh).
       # rally_maintenance_mode carries only the scrape labels (job, instance),
@@ -167,13 +158,8 @@ groups:
               docker exec rally-monitor sh -c 'tail -50 /results/$(ls /results | grep -E "^[0-9]{8}T[0-9]{6}Z$" | tail -1)/run.log'
             Re-run on demand: docker exec -u rally rally-monitor /scripts/run_tests.sh
 
-      # -----------------------------------------------------------------------
-      # SERVICE DOWN - Critical: entire service is failing
-      # -----------------------------------------------------------------------
-      # Maintenance inhibition (opt-in): suppress while a maintenance-type
-      # announcement is active. on(job, instance) matches rally_maintenance_mode
-      # (scrape labels only) against this rule's labeled series. Enable to silence expected service-wide
-      # failures during planned maintenance windows:
+      # Maintenance inhibition (opt-in, see RallyTestFailure), for expected
+      # service-wide failures:
       #   expr: rally_service_status == 0 and on(job, instance) rally_data_valid == 1 unless on(job, instance) rally_maintenance_mode == 1
       - alert: RallyServiceDown
         expr: rally_service_status == 0 and on(job, instance) rally_data_valid == 1
@@ -189,13 +175,8 @@ groups:
             This may indicate a service outage or major degradation.
           runbook: *rally_test_runbook
 
-      # -----------------------------------------------------------------------
-      # SLA BREACH - Warning: SLA criteria not met
-      # -----------------------------------------------------------------------
-      # Maintenance inhibition (opt-in): suppress while a maintenance-type
-      # announcement is active. on(job, instance) matches rally_maintenance_mode
-      # (scrape labels only) against this rule's labeled series. Enable to avoid SLA-breach noise from
-      # degraded performance during planned maintenance:
+      # Maintenance inhibition (opt-in, see RallyTestFailure), for SLA-breach
+      # noise from degraded performance:
       #   expr: rally_task_sla_passed == 0 and on(job, instance) rally_data_valid == 1 unless on(job, instance) rally_maintenance_mode == 1
       - alert: RallySLABreach
         expr: rally_task_sla_passed == 0 and on(job, instance) rally_data_valid == 1
@@ -212,11 +193,6 @@ groups:
 
   - name: rally_data
     rules:
-      # -----------------------------------------------------------------------
-      # DATA INVALID - Warning: exporter has no valid result data
-      # Fires when rally_data_valid is 0, meaning the summary file is missing,
-      # corrupt, or still at its initial "waiting_for_first_run" seed value.
-      # -----------------------------------------------------------------------
       - alert: RallyDataInvalid
         expr: rally_data_valid == 0
         for: 30m
@@ -273,10 +249,7 @@ groups:
       # -----------------------------------------------------------------------
       # RUN SETUP FAILED - Critical: the last run aborted before any test
       # The summary carries a top-level error, so there are no per-service
-      # results and RallyServiceDown/RallyTestFailure cannot fire. The error
-      # field says which setup step failed: deployment_setup_failed (Keystone
-      # auth or OS_AUTH_URL reachability; see deployment.log) or
-      # task_args_write_failed (the run directory is not writable).
+      # results and RallyServiceDown/RallyTestFailure cannot fire.
       # -----------------------------------------------------------------------
       - alert: RallyRunSetupFailed
         expr: rally_run_setup_ok == 0 and rally_data_valid == 1
@@ -300,7 +273,7 @@ groups:
             Then re-run: docker exec -u rally rally-monitor /scripts/run_tests.sh
 
       # -----------------------------------------------------------------------
-      # OVERALL HEALTH - Critical: everything is failing
+      # OVERALL HEALTH - Critical: at least one service is failing
       # -----------------------------------------------------------------------
       # A run aborted during setup also sets rally_overall_success 0; it is
       # excluded here (per instance -- all three share the scrape labels)
@@ -342,15 +315,9 @@ groups:
             the service endpoint before waiting on the next Rally run.
           runbook: "docker exec rally-monitor tail -f /rally/logs/health-check.log"
 
-      # -----------------------------------------------------------------------
-      # API SIGNAL LOST - Warning: overall reachability is 0
-      # rally_api_overall_up fails closed: it is 0 on a real outage AND when the
-      # health pipeline is broken/stale (corrupt or missing health.json, or one
-      # older than rally_api_stale_after_seconds), in which case the per-service
-      # rally_api_up series are absent and cannot fire RallyApiDown. This catch-all covers both a sustained overall
-      # outage and a silently-broken health pipeline. Per-service RallyApiDown
-      # stays the page-worthy critical; this stays a warning.
-      # -----------------------------------------------------------------------
+      # Covers both a sustained overall outage and a silently-broken health
+      # pipeline. Per-service RallyApiDown stays the page-worthy critical; this
+      # stays a warning.
       - alert: RallyApiSignalLost
         expr: rally_api_overall_up == 0
         for: 60m

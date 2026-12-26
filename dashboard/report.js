@@ -4,21 +4,17 @@
  * render_report.py embeds a normalized payload in a non-executable
  * <script type="application/json" id="rally-report-data"> block (exempt from
  * the strict CSP script-src) and pulls this file plus vendored Chart.js by
- * same-origin relative path. We render the whole report here: a WORKING
- * collapsible left nav (our own click handlers -- the Rally/AngularJS report's
- * ng-show/ng-hide nav broke when the CDN scripts did not load), an overview
- * table, per-scenario detail with an atomic-action duration chart, the input
- * config, and error tracebacks.
+ * same-origin relative path. We render the whole report here: a collapsible
+ * left nav, an overview table, per-scenario detail with an atomic-action
+ * duration chart, the input config, and error tracebacks.
  *
  * Views are routed by the URL hash (#overview, #input, #scenario=<idx>), so a
  * scenario view is linkable and back/forward work. With no hash the report
  * opens on the first failed scenario, or the overview when everything passed.
  *
- * The pure helpers below (groupScenarios / scenarioStatus / formatSeconds /
- * atomicBars / parseHash / selectionHash / initialSelection / routeFor) are
- * self-contained top-level functions so the Node contract tests
- * can extract and evaluate them in isolation (report.js stays a classic
- * script, unlike the dashboard's ES modules in js/).
+ * A classic script, unlike the dashboard's ES modules in js/. It renders only
+ * when there is a document, so the Node contract tests can load it and call its
+ * pure helpers.
  */
 
 // --- Pure helpers (Node-testable) -------------------------------------------
@@ -26,7 +22,7 @@
 function scenarioStatus(scenario) {
   // A scenario passes only with at least one iteration, no iteration errors,
   // and every SLA criterion satisfied -- mirrors the all-green intent used for
-  // service status in run_tests.sh::build_summary.
+  // service status in run_lib.sh::build_summary.
   if (!scenario || !scenario.iterations) return "failed";
   if (scenario.errors && scenario.errors > 0) return "failed";
   if (scenario.sla_passed === false) return "failed";
@@ -94,12 +90,7 @@ function routeFor(hash, scenarios) {
 // --- DOM rendering ----------------------------------------------------------
 
 function cssVar(name, fallback) {
-  try {
-    const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
-    return v || fallback;
-  } catch (_e) {
-    return fallback;
-  }
+  return getComputedStyle(document.documentElement).getPropertyValue(name).trim() || fallback;
 }
 
 function el(tag, className, text) {
@@ -122,8 +113,6 @@ function readPayload() {
 let activeChart = null;
 
 function buildNav(navEl, payload, go) {
-  navEl.textContent = "";
-
   const fixed = el("div", "report-nav-fixed");
   fixed.appendChild(navButton("Task overview", () => go({ view: "overview" })));
   fixed.appendChild(navButton("Input file", () => go({ view: "input" })));
@@ -245,8 +234,7 @@ function renderOverview(mainEl, payload, go) {
     tr.appendChild(el("td", null, (Number(s.full_duration) || 0).toFixed(3)));
     tr.appendChild(el("td", null, String(s.iterations || 0)));
     tr.appendChild(el("td", null, s.runner || "—"));
-    const errTd = el("td", s.errors ? "report-err" : null, String(s.errors || 0));
-    tr.appendChild(errTd);
+    tr.appendChild(el("td", s.errors ? "report-err" : null, String(s.errors || 0)));
     tr.appendChild(el("td", null, String(s.hooks || 0)));
     const slaTd = el("td");
     slaTd.appendChild(statusPill(s.sla_passed ? "passed" : "failed", s.sla_passed ? "Pass" : "Fail"));
@@ -258,15 +246,13 @@ function renderOverview(mainEl, payload, go) {
 }
 
 function statusPill(status, label) {
-  return el("span", `report-pill status-${status}`, label || status);
+  return el("span", `report-pill status-${status}`, label);
 }
 
 function renderInput(mainEl, payload) {
   mainEl.appendChild(el("h1", "report-h1", "Input file"));
   const config = payload.scenarios.map((s) => ({ [s.name]: s.config }));
-  const pre = el("pre", "report-json");
-  pre.textContent = JSON.stringify(config, null, 2);
-  mainEl.appendChild(pre);
+  mainEl.appendChild(el("pre", "report-json", JSON.stringify(config, null, 2)));
 }
 
 function renderScenario(mainEl, scenario) {
@@ -277,7 +263,6 @@ function renderScenario(mainEl, scenario) {
   mainEl.appendChild(head);
   if (scenario.description) mainEl.appendChild(el("p", "report-desc", scenario.description));
 
-  // Summary stat tiles.
   const stats = el("div", "report-stats");
   const ds = scenario.duration_stats || {};
   [
@@ -296,7 +281,6 @@ function renderScenario(mainEl, scenario) {
   });
   mainEl.appendChild(stats);
 
-  // Atomic-action duration chart.
   if (scenario.atomics && scenario.atomics.length) {
     mainEl.appendChild(el("h2", "report-h2", "Atomic action durations (avg)"));
     const wrap = el("div", "report-chart-wrap");
@@ -307,7 +291,6 @@ function renderScenario(mainEl, scenario) {
     drawAtomicChart(canvas, scenario.atomics);
   }
 
-  // SLA table.
   if (scenario.sla && scenario.sla.length) {
     mainEl.appendChild(el("h2", "report-h2", "SLA"));
     const table = el("table", "report-table");
@@ -340,26 +323,18 @@ function renderScenario(mainEl, scenario) {
       if (err.count > 1) summary.appendChild(el("span", "report-error-count", `×${err.count}`));
       summary.appendChild(el("span", "report-error-msg", err.message || ""));
       details.appendChild(summary);
-      if (err.traceback) {
-        const pre = el("pre", "report-trace");
-        pre.textContent = err.traceback;
-        details.appendChild(pre);
-      }
+      if (err.traceback) details.appendChild(el("pre", "report-trace", err.traceback));
       mainEl.appendChild(details);
     });
   }
 
-  // Per-scenario input config.
   mainEl.appendChild(el("h2", "report-h2", "Input file"));
-  const pre = el("pre", "report-json");
-  pre.textContent = JSON.stringify(scenario.config || {}, null, 2);
-  mainEl.appendChild(pre);
+  mainEl.appendChild(el("pre", "report-json", JSON.stringify(scenario.config || {}, null, 2)));
 }
 
 function drawAtomicChart(canvas, atomics) {
   if (typeof Chart === "undefined") return;
   const { labels, data } = atomicBars(atomics);
-  destroyChart();
   activeChart = new Chart(canvas.getContext("2d"), {
     type: "bar",
     data: {
@@ -380,7 +355,7 @@ function drawAtomicChart(canvas, atomics) {
       plugins: { legend: { display: false } },
       scales: {
         x: {
-          ticks: { color: cssVar("--chart-axis-tick", "#64748b") },
+          ticks: { color: cssVar("--chart-axis-tick", "#8190a6") },
           grid: { color: cssVar("--chart-grid", "rgba(255,255,255,0.04)") },
         },
         y: {
@@ -396,7 +371,6 @@ function initReport() {
   const payload = readPayload();
   const navEl = document.getElementById("reportNav");
   const mainEl = document.getElementById("reportMain");
-  if (!navEl || !mainEl) return;
 
   // `navigated` is false only for the initial render, which must neither
   // scroll nor move focus.
@@ -439,28 +413,8 @@ function initReport() {
   });
 
   buildNav(navEl, payload, go);
-  pruneFailedThemeLinks();
   render(routeFor(window.location.hash, payload.scenarios), false);
 }
 
-function pruneFailedThemeLinks() {
-  // A dangling custom-theme <link> (no custom theme installed) 404s; the browser
-  // ignores it, but we drop the node to keep the DOM clean. A listener added
-  // here instead of an inline onerror handler keeps the strict CSP. (The
-  // dashboard's js/theme.js probes the files with fetch instead, because its
-  // error events may fire before the module runs.)
-  document.querySelectorAll("link.custom-theme-css").forEach((link) => {
-    if (link.sheet === null) {
-      // Sheet may still be loading; only prune once clearly failed.
-      link.addEventListener("error", () => link.remove());
-    }
-  });
-}
-
-if (typeof document !== "undefined") {
-  if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", initReport);
-  } else {
-    initReport();
-  }
-}
+// Loaded with defer, so the page is parsed by now. No document under node (tests).
+if (typeof document !== "undefined") initReport();

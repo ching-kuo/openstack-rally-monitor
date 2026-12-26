@@ -1,34 +1,25 @@
 #!/usr/bin/env python3
 """Single-session OpenStack API health checker.
 
-Replaces the six per-service ``openstack <cmd>`` CLI invocations that
-``health_check.sh`` used to spawn. Each CLI call started a fresh Python
-interpreter and performed a full keystoneauth token issuance, so the recorded
-``latency_ms`` measured ~1-3 s of client startup + auth rather than API
-latency, and every 15-minute cycle issued ~6 Keystone tokens.
-
 This module authenticates ONCE (one openstacksdk Connection, one token), times
 that initial token issuance as the keystone check, then issues one cheap
 read-only GET per dependent service reusing the cached token. The result is the
-same ``health.json`` document shape, emitted on stdout; ``health_check.sh``
-owns writing the files and history.
+``health.json`` document, emitted on stdout; ``health_check.sh`` owns writing
+the files and history.
 
 A third status -- ``degraded`` -- is reported when a call succeeds but takes
 longer than ``HEALTH_LATENCY_WARN_MS`` (default 5000). ``degraded`` counts as
 UP for availability/uptime purposes (the service is reachable, just slow); the
 distinction surfaces as an amber cell on the dashboard and in the latency gauge.
-
-Testability: :func:`run_checks` takes a connection-like object and injectable
-``now_fn``/``warn_ms``, so tests inject fakes (objects that succeed fast,
-succeed slowly, or raise) without needing openstacksdk installed. The real
-Connection is built lazily in :func:`build_connection`, imported inside the
-function so this module stays importable in environments without the SDK.
 """
+from __future__ import annotations
+
 import json
 import os
 import re
 import sys
 import time
+from collections.abc import Callable
 from datetime import datetime, timezone
 
 # Service check order. keystone is first and special (its "check" is the token
@@ -42,37 +33,29 @@ DEPENDENT_SERVICES = ("nova", "neutron", "glance", "cinder", "swift")
 DEFAULT_WARN_MS = 5000
 
 # Per-request timeout (seconds) for every API call, token issuance included.
-# Without it a hung endpoint blocks the checker indefinitely and, because
-# health_check.sh holds a non-blocking flock, every later cron check exits
-# early: health.json silently stops updating. health_check.sh also wraps the
-# whole checker in `timeout` as a backstop.
+# Without it one hung endpoint blocks the checker until health_check.sh's
+# `timeout` backstop kills it and reports every service down.
 API_TIMEOUT_SECONDS = 30
 
-# Default monitored service set; mirrors run_tests.sh DEFAULT_RALLY_SERVICES.
+# Default monitored service set; mirrors os_helpers.sh DEFAULT_RALLY_SERVICES.
 DEFAULT_RALLY_SERVICES = ("keystone", "nova", "neutron", "glance", "cinder", "swift")
 
 
 def _utc_now_iso() -> str:
-    """Current UTC time as an ISO 8601 ``Z``-suffixed string."""
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 _SERVICE_NAME_RE = re.compile(r"[a-z0-9_-]+")  # fullmatch: `$` allows a trailing \n
 
 
-def parse_rally_services(raw, default=DEFAULT_RALLY_SERVICES) -> tuple:
+def parse_rally_services(raw: str | None) -> tuple:
     """Parse RALLY_SERVICES into a normalized, ordered tuple of service names.
 
-    Normalization mirrors os_helpers.sh's parse_rally_services and
-    health_check.sh's all-down jq fallback (keep the three in sync): split on
-    commas, lowercase, strip ALL whitespace, drop empty segments, dedupe
-    preserving first-seen order, then drop any token not matching the
-    ``^[a-z0-9_-]+$`` allowlist. The allowlist is path-traversal hardening --
-    service names index scenario/report filenames downstream, so a token like
-    "../etc" must never survive. Dropped tokens are warned to stderr (matching
-    the unregistered-service warning convention). An unset/empty value (or one
-    that normalizes to nothing, including when every token is dropped by the
-    allowlist) falls back to ``default``.
+    The rules, and the reason for the allowlist, are documented at
+    os_helpers.sh's parse_rally_services; keep it, this and
+    health_fallback_filter.jq in sync. Dropped tokens are warned to stderr. An
+    unset/empty value (or one that normalizes to nothing, including when every
+    token is dropped by the allowlist) falls back to ``DEFAULT_RALLY_SERVICES``.
 
     keystone is ALWAYS included in the effective set and placed first: the
     health check must authenticate regardless (the openstacksdk session), and
@@ -81,50 +64,38 @@ def parse_rally_services(raw, default=DEFAULT_RALLY_SERVICES) -> tuple:
     auth liveness is always reported -- and means "keystone" never silently
     disappears from the dashboard/exporter even if an operator trims it out.
     """
-    if raw is None:
-        names = list(default)
-    else:
-        names = []
-        seen = set()
-        for token in str(raw).split(","):
-            name = "".join(token.split()).lower()
-            if not name or name in seen:
-                continue
-            if not _SERVICE_NAME_RE.fullmatch(name):
-                print(
-                    f"api_health_check: dropping invalid service name "
-                    f"'{name}' (allowlist ^[a-z0-9_-]+$)",
-                    file=sys.stderr,
-                )
-                continue
-            seen.add(name)
-            names.append(name)
-        if not names:
-            names = list(default)
+    names = []
+    seen = set()
+    for token in (raw or "").split(","):
+        name = "".join(token.split()).lower()
+        if not name or name in seen:
+            continue
+        if not _SERVICE_NAME_RE.fullmatch(name):
+            print(
+                f"api_health_check: dropping invalid service name "
+                f"'{name}' (allowlist ^[a-z0-9_-]+$)",
+                file=sys.stderr,
+            )
+            continue
+        seen.add(name)
+        names.append(name)
 
-    # Always include keystone, first, deduped.
-    effective = ["keystone"]
-    for name in names:
-        if name != "keystone":
-            effective.append(name)
-    return tuple(effective)
+    return ("keystone", *(n for n in names or DEFAULT_RALLY_SERVICES if n != "keystone"))
 
 
-def parse_warn_ms(raw, default: int = DEFAULT_WARN_MS) -> int:
+def parse_warn_ms(raw: str | None) -> int:
     """Parse HEALTH_LATENCY_WARN_MS defensively.
 
-    Garbage, empty, negative, or non-integer values fall back to ``default``
-    so a typo in the environment can never silently disable the degraded
-    threshold or make every check degraded.
+    Unset, garbage, empty, negative, or non-integer values fall back to
+    ``DEFAULT_WARN_MS`` so a typo in the environment can never silently disable
+    the degraded threshold or make every check degraded.
     """
-    if raw is None:
-        return default
     try:
-        value = int(str(raw).strip())
-    except (TypeError, ValueError):
-        return default
+        value = int(raw)
+    except (TypeError, ValueError):  # TypeError: None (unset)
+        return DEFAULT_WARN_MS
     if value <= 0:
-        return default
+        return DEFAULT_WARN_MS
     return value
 
 
@@ -143,12 +114,7 @@ def _service_probes(conn):
     """Map each dependent service to a zero-arg callable that performs its GET.
 
     Bound here (not at import) so the connection-like object can be a test fake.
-    Calls are the cheapest read-only operations the SDK offers:
-      - nova:    conn.compute.servers(limit=1)        -> list servers
-      - neutron: conn.network.networks(limit=1)       -> list networks
-      - glance:  conn.image.images(limit=1)           -> list images
-      - cinder:  conn.block_storage.volumes(limit=1)  -> list volumes
-      - swift:   conn.object_store.get_account_metadata() -> HEAD account
+    Calls are the cheapest read-only operations the SDK offers.
     """
     return {
         "nova": lambda: _consume_one(conn.compute.servers(limit=1)),
@@ -167,16 +133,28 @@ def _classify(latency_ms: int, warn_ms: int) -> str:
 
 
 def _result(status: str, latency_ms: int, checked_at: str) -> dict:
-    """Build a single per-service result object."""
-    return {"status": status, "latency_ms": int(latency_ms), "checked_at": checked_at}
+    return {"status": status, "latency_ms": latency_ms, "checked_at": checked_at}
+
+
+def _probe(call: Callable[[], object], now_fn: Callable[[], str], warn_ms: int) -> dict:
+    """Time ``call()`` and return its result; any exception means "down"."""
+    checked_at = now_fn()
+    t0 = time.monotonic()
+    try:
+        call()
+        reachable = True
+    except Exception:  # noqa: BLE001 - any SDK/auth error means the service is down
+        reachable = False
+    ms = round((time.monotonic() - t0) * 1000)
+    return _result(_classify(ms, warn_ms) if reachable else "down", ms, checked_at)
 
 
 def _overall(services: dict) -> str:
     """Aggregate per-service statuses with precedence down > degraded > up."""
-    statuses = [svc.get("status") for svc in services.values()]
-    if any(s == "down" for s in statuses):
+    statuses = [svc["status"] for svc in services.values()]
+    if "down" in statuses:
         return "down"
-    if any(s == "degraded" for s in statuses):
+    if "degraded" in statuses:
         return "degraded"
     return "up"
 
@@ -193,23 +171,13 @@ def run_checks(conn, now_fn=None, warn_ms: int = DEFAULT_WARN_MS, services=None)
     deterministic timestamps. ``warn_ms`` is the degraded threshold.
 
     ``services`` is the effective monitored set (normalized, keystone first);
-    defaults to the full known set so existing callers/tests are unchanged.
-    Only the configured dependent services are checked. A configured service
-    with NO registered checker (e.g. "octavia") is SKIPPED with a stderr
-    warning rather than emitted as a synthetic status. Rationale: a placeholder
-    status would propagate into overall/uptime/exporter semantics (an "unknown"
-    would either pollute the down>degraded>up precedence or silently count as
-    up), whereas skipping it is something every consumer already tolerates --
-    the dashboard derives its service list from health.json keys, and the
-    exporter clears-and-sets gauges per scrape. The omission is the honest
-    signal: we have no probe for it. (The smoke test in run_tests.sh is the
-    place a brand-new service gets a SKIP card via a missing scenario file.)
+    defaults to the full known set. A configured service with NO registered
+    checker (e.g. "octavia") is SKIPPED with a stderr warning: a synthetic
+    status would distort overall and uptime.
 
     Keystone is checked by timing ``conn.authorize()`` (the initial token
-    issuance). If that fails, no token exists, so the dependent services cannot
-    be reached: keystone is reported "down" and each checked dependent service
-    is reported "down" with latency 0 (they were never attempted), making the
-    overall status "down".
+    issuance). If that fails, no token exists, so every dependent service is
+    reported "down" with latency 0 (never attempted).
     """
     now_fn = now_fn or _utc_now_iso
     if services is None:
@@ -231,39 +199,14 @@ def run_checks(conn, now_fn=None, warn_ms: int = DEFAULT_WARN_MS, services=None)
                 file=sys.stderr,
             )
 
-    results: dict = {}
-
-    # --- keystone: time the token issuance ---------------------------------
-    checked_at = now_fn()
-    t0 = time.monotonic()
-    auth_ok = True
-    try:
-        conn.authorize()
-    except Exception:  # noqa: BLE001 - any SDK/auth error means keystone is down
-        auth_ok = False
-    keystone_ms = int(round((time.monotonic() - t0) * 1000))
-
-    if auth_ok:
-        results["keystone"] = _result(
-            _classify(keystone_ms, warn_ms), keystone_ms, checked_at
-        )
-        # --- dependent services: one timed read-only GET each --------------
-        for name in dependents:
-            checked_at = now_fn()
-            t0 = time.monotonic()
-            try:
-                probes[name]()
-                reachable = True
-            except Exception:  # noqa: BLE001 - any error means the service is down
-                reachable = False
-            ms = int(round((time.monotonic() - t0) * 1000))
-            status = _classify(ms, warn_ms) if reachable else "down"
-            results[name] = _result(status, ms, checked_at)
-    else:
-        # Without a token the dependent services are unreachable. Report them
-        # all down with latency 0 (never attempted) so overall is "down".
-        results["keystone"] = _result("down", keystone_ms, checked_at)
-        for name in dependents:
+    # keystone: time the token issuance.
+    results = {"keystone": _probe(conn.authorize, now_fn, warn_ms)}
+    auth_ok = results["keystone"]["status"] != "down"
+    # Dependent services: one timed read-only GET each.
+    for name in dependents:
+        if auth_ok:
+            results[name] = _probe(probes[name], now_fn, warn_ms)
+        else:
             results[name] = _result("down", 0, now_fn())
 
     return {

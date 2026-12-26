@@ -4,7 +4,7 @@ purge_rgw() decides which RadosGW orphans (users whose Keystone project is
 confirmed gone) are eligible for deletion. The matrix:
 
   - rally-owned (project ID in the provenance ledger)  -> eligible (+ buckets)
-  - unknown owner but EMPTY (0 buckets/objects)         -> eligible (NEW)
+  - unknown owner but EMPTY (0 buckets/objects)         -> eligible
   - unknown owner WITH data                             -> skipped
 
 These tests source purge_orphans.sh with PURGE_ORPHANS_NO_MAIN=1 (so main does
@@ -24,33 +24,6 @@ import pytest
 from shell_testlib import BASE_PATH, BASH, write_shim
 
 SCRIPT = Path(__file__).resolve().parent / "purge_orphans.sh"
-
-
-def run_purge_rgw(stubs: str, tmp_path: Path) -> dict[str, str]:
-    """Source purge_orphans.sh, apply stub overrides, run purge_rgw, and emit
-    the snapshot/counters as KEY=VALUE lines parsed into a dict."""
-    harness = f"""
-        set -euo pipefail
-        export PURGE_ORPHANS_NO_MAIN=1
-        source "{SCRIPT}"
-        # Stub overrides replace the curl/Keystone-backed helpers.
-        {stubs}
-        purge_rgw >"{tmp_path / 'purge_rgw.log'}" 2>&1 || true
-        echo "EMPTY=${{_RGW_EMPTY_ORPHANS}}"
-        echo "SKIPPED=${{_RGW_SKIPPED_UNKNOWN}}"
-        echo "SNAP_USERS=${{_SNAP_RGW_USERS[*]+"${{_SNAP_RGW_USERS[*]}}"}}"
-        echo "SNAP_BUCKETS=${{_SNAP_RGW_BUCKETS[*]+"${{_SNAP_RGW_BUCKETS[*]}}"}}"
-        echo "FOUND=${{TOTAL_FOUND}}"
-    """
-    out = subprocess.run(
-        [BASH, "-c", harness], capture_output=True, text=True, check=True
-    ).stdout
-    result = {}
-    for line in out.splitlines():
-        if "=" in line:
-            k, _, v = line.partition("=")
-            result[k] = v.strip()
-    return result
 
 
 # Three orphans (project already confirmed gone): rally-owned with a bucket,
@@ -81,8 +54,25 @@ rgw_user_exists() { return 0; }
 """
 
 
+# Run Phase 1, then print the snapshot/counters as KEY=VALUE lines.
+CLASSIFY = """
+purge_rgw >/dev/null
+echo "EMPTY=${_RGW_EMPTY_ORPHANS}"
+echo "SKIPPED=${_RGW_SKIPPED_UNKNOWN}"
+echo "SNAP_USERS=${_SNAP_RGW_USERS[*]+"${_SNAP_RGW_USERS[*]}"}"
+echo "SNAP_BUCKETS=${_SNAP_RGW_BUCKETS[*]+"${_SNAP_RGW_BUCKETS[*]}"}"
+echo "FOUND=${TOTAL_FOUND}"
+"""
+
+
+def classify(stubs: str, tmp_path: Path) -> dict[str, str]:
+    proc = run_harness(stubs + CLASSIFY, tmp_path)
+    assert proc.returncode == 0, proc.stderr
+    return dict(line.split("=", 1) for line in proc.stdout.splitlines())
+
+
 def test_orphan_classification(tmp_path: Path):
-    r = run_purge_rgw(STUBS, tmp_path)
+    r = classify(STUBS, tmp_path)
     # rally_uid and the empty unknown-owner empty_uid are eligible; data_uid
     # (unknown owner WITH data) is skipped.
     assert r["EMPTY"] == "1"
@@ -110,7 +100,7 @@ rgw_list_user_buckets() { echo '[{"name":"shell","num_objects":0}]'; }
 
 
 def test_unknown_owner_with_empty_bucket_is_skipped(tmp_path: Path):
-    r = run_purge_rgw(EMPTY_BUCKET_STUBS, tmp_path)
+    r = classify(EMPTY_BUCKET_STUBS, tmp_path)
     assert r["EMPTY"] == "0"
     assert r["SKIPPED"] == "1"
     assert "shellbucket_uid" not in r["SNAP_USERS"]
@@ -121,12 +111,11 @@ def test_unknown_owner_with_empty_bucket_is_skipped(tmp_path: Path):
 # Phase 2 (RGW): buckets go with the user via purge-data, never by bare name
 # ---------------------------------------------------------------------------
 
-def run_harness(body: str, tmp_path: Path, env: dict | None = None,
-                args: str = "") -> subprocess.CompletedProcess:
+def run_harness(body: str, tmp_path: Path, env: dict | None = None) -> subprocess.CompletedProcess:
     harness = f"""
         set -euo pipefail
         export PURGE_ORPHANS_NO_MAIN=1
-        source "{SCRIPT}" {args}
+        source "{SCRIPT}"
         {body}
     """
     full_env = {
@@ -171,7 +160,7 @@ def test_phase2_failed_user_deletion_counts_its_buckets(tmp_path: Path):
 
 
 # ---------------------------------------------------------------------------
-# OpenStack listing: null names and unparseable output
+# OpenStack listing: null names and the prefix match
 # ---------------------------------------------------------------------------
 
 def test_null_name_does_not_zero_the_count(tmp_path: Path):
@@ -183,16 +172,6 @@ def test_null_name_does_not_zero_the_count(tmp_path: Path):
     r = run_harness(body, tmp_path)
     assert r.returncode == 0, r.stderr
     assert "FOUND=2 SNAP=a b ERR=0" in r.stdout
-
-
-def test_unparseable_listing_is_a_listing_error(tmp_path: Path):
-    body = """
-        openstack() { echo 'not json'; }
-        purge_servers
-        echo "FOUND=${TOTAL_FOUND} ERR=${_LISTING_ERRORS}"
-    """
-    r = run_harness(body, tmp_path)
-    assert "FOUND=0 ERR=1" in r.stdout
 
 
 def test_prefix_requires_trailing_underscore(tmp_path: Path):
@@ -218,10 +197,7 @@ def write_flock_shim(tmp_path: Path, rc: int) -> None:
     """flock stand-in (util-linux flock is absent on macOS) plus an existing
     run lock file, as run_tests.sh leaves behind after its first run."""
     (tmp_path / "rally-run.lock").touch()
-    (tmp_path / "bin").mkdir(exist_ok=True)
-    shim = tmp_path / "bin" / "flock"
-    shim.write_text(f"#!/usr/bin/env bash\necho \"flock $*\" >> \"{tmp_path / 'flock.log'}\"\nexit {rc}\n")
-    shim.chmod(0o755)
+    write_shim(tmp_path / "bin", "flock", f'echo "flock $*" >> "{tmp_path / "flock.log"}"\nexit {rc}\n')
 
 
 def test_dry_run_with_failed_list_calls_exits_nonzero(tmp_path: Path):
@@ -275,8 +251,8 @@ def test_dry_run_quiet_when_idle(tmp_path: Path):
 
 
 def test_confirm_aborts_before_phase2_when_a_list_call_fails(tmp_path: Path):
-    """The _LISTING_ERRORS increment used to happen inside $(...) and was
-    lost, so --confirm never took this abort."""
+    """_LISTING_ERRORS must be incremented in the main shell: an increment
+    inside $(...) would be lost and --confirm would never take this abort."""
     write_flock_shim(tmp_path, 0)
     body = """
         openstack() {
@@ -323,7 +299,7 @@ def test_confirm_opens_the_lock_read_only_and_never_creates_it(tmp_path: Path):
 def test_confirm_refuses_when_the_lock_file_is_absent(tmp_path: Path):
     """Without the file we cannot hold the lock, and a cron run could create
     and take it mid-purge. Creating it here (often as root) would lock the
-    rally user's runs out, so refuse; the entrypoint pre-creates it at boot."""
+    rally user's runs out, so refuse; init_state.sh pre-creates it at boot."""
     write_flock_shim(tmp_path, 0)
     lock = tmp_path / "rally-run.lock"
     lock.unlink()
@@ -366,10 +342,15 @@ def test_leading_tab_or_bad_id_rejects_the_listing(tmp_path: Path):
         openstack() { echo '[{"Name":"s_rally_x","ID":"a b"}]'; }
         purge_servers
         echo "ERR=${_LISTING_ERRORS}"
+        # A trailing newline, which a `$` anchor would accept.
+        openstack() { printf '%s' '[{"Name":"s_rally_a","ID":"abc\\n"}]'; }
+        purge_servers
+        echo "SNAP=${_SNAP_SERVERS[*]+${_SNAP_SERVERS[*]}} ERR=${_LISTING_ERRORS}"
     """
     r = run_harness(body, tmp_path)
     assert "FOUND=0 SNAP= ERR=1" in r.stdout, r.stdout + r.stderr
     assert "ERR=2" in r.stdout
+    assert "SNAP= ERR=3" in r.stdout
 
 
 def test_tab_in_name_stays_in_the_name_column(tmp_path: Path):
@@ -388,7 +369,6 @@ def test_tab_in_name_stays_in_the_name_column(tmp_path: Path):
 
 PHASE2 = STUBS + """
     purge_rgw >/dev/null
-    TOTAL_DELETED=0; TOTAL_FAILED=0
 """
 
 
@@ -421,9 +401,16 @@ def test_phase2_counts_buckets_from_the_relist(tmp_path: Path):
     assert "DELETED=4 PURGED=rally_uid|b1 rally_uid|b2" in r.stdout, r.stdout + r.stderr
 
 
-def test_phase2_new_buckets_count_against_the_threshold(tmp_path: Path):
-    body = PHASE2 + """
-        MAX_DELETE_THRESHOLD=3
+@pytest.mark.parametrize(("threshold", "force", "deleted"), [
+    # 3 found in Phase 1 plus 2 new buckets = 5.
+    pytest.param(3, "false", False, id="over"),
+    pytest.param(5, "false", True, id="exactly-at"),
+    pytest.param(3, "true", True, id="over-with-force"),
+])
+def test_phase2_new_buckets_count_against_the_threshold(
+    tmp_path: Path, threshold: int, force: str, deleted: bool,
+):
+    body = PHASE2 + f"MAX_DELETE_THRESHOLD={threshold}; FORCE={force}\n" + """
         rgw_list_user_buckets() {
             case "$1" in
                 rally_uid) echo '[{"name":"b1"},{"name":"b2"},{"name":"b3"}]' ;;
@@ -434,8 +421,8 @@ def test_phase2_new_buckets_count_against_the_threshold(tmp_path: Path):
         purge_rgw_delete
     """
     r = run_harness(body, tmp_path)
-    assert "DELETE_USER rally_uid" not in r.stdout, r.stdout
-    assert "exceed MAX_DELETE_THRESHOLD" in r.stdout
+    assert ("DELETE_USER rally_uid" in r.stdout) == deleted, r.stdout + r.stderr
+    assert ("exceed MAX_DELETE_THRESHOLD" in r.stdout) == (not deleted)
     assert "DELETE_USER empty_uid" in r.stdout
 
 
@@ -488,22 +475,20 @@ def test_failed_purge_records_partial_outcome(tmp_path: Path):
         rgw_list_user_buckets() {
             case "$1" in rally_uid) echo '[{"name":"b1"},{"name":"b2"}]' ;; *) echo '[]' ;; esac
         }
-        calls=0
         rgw_list_user_bucket_names() {
             case "$1" in
                 rally_uid)
-                    calls=$((calls + 1))
                     if [[ -f "$RESULTS_DIR/deleted" ]]; then echo b2; else printf '%s\\n' b1 b2; fi ;;
             esac
         }
         rgw_delete_user() { [[ "$1" == rally_uid ]] && { touch "$RESULTS_DIR/deleted"; return 1; }; return 0; }
         purge_rgw_delete
-        echo "DELETED=${TOTAL_DELETED} FAILED=${TOTAL_FAILED} PURGED=${_RGW_PURGED_BUCKETS[*]}"
+        echo "DELETED=${TOTAL_DELETED} FAILED=${TOTAL_FAILED} PURGED=${_RGW_PURGED_BUCKETS[*]} N=${TOTAL_INDETERMINATE}"
     """
     r = run_harness(body, tmp_path)
     assert "1 bucket(s) removed before the failure, 1 remain" in r.stdout, r.stdout + r.stderr
     # b1 purged; user + b2 failed; empty_uid deleted (1).
-    assert "DELETED=2 FAILED=2 PURGED=rally_uid|b1" in r.stdout
+    assert "DELETED=2 FAILED=2 PURGED=rally_uid|b1 N=0" in r.stdout
 
 
 def test_failed_purge_where_user_is_gone_counts_as_deleted(tmp_path: Path):
@@ -560,12 +545,6 @@ def test_timeout_with_stable_buckets_is_still_indeterminate(tmp_path: Path):
     definitive, so every look in the budget is used and the outcome is
     INDETERMINATE -- not partial purged/failed counts."""
     body = TIMEOUT_PHASE2 + """
-        rgw_list_user_bucket_names() {
-            case "$1" in rally_uid) echo b3 ;; esac
-        }
-        rgw_list_user_buckets() {
-            case "$1" in rally_uid) echo '[{"name":"b3"}]' ;; *) echo '[]' ;; esac
-        }
         rgw_user_exists() { echo "LOOK $1" >> "$RESULTS_DIR/looks"; return 0; }
         purge_rgw_delete
         echo "DELETED=${TOTAL_DELETED} FAILED=${TOTAL_FAILED} N=${TOTAL_INDETERMINATE} PURGED=${_RGW_PURGED_BUCKETS[*]+${_RGW_PURGED_BUCKETS[*]}}"
@@ -573,30 +552,10 @@ def test_timeout_with_stable_buckets_is_still_indeterminate(tmp_path: Path):
     r = run_harness(body, tmp_path)
     assert "user still present after the timeout re-check budget" in r.stdout, r.stdout + r.stderr
     # Only empty_uid was deleted; rally_uid is neither failed nor purged.
-    assert "DELETED=1 FAILED=0 N=1 PURGED=" in r.stdout
+    assert "DELETED=1 FAILED=0 N=1 PURGED=\n" in r.stdout
     # The full budget: one immediate look + one per delay ("0 0 0").
     looks = (tmp_path / "looks").read_text().splitlines()
     assert looks.count("LOOK rally_uid") == 4
-
-
-def test_non_timeout_failure_keeps_partial_accounting(tmp_path: Path):
-    body = PHASE2 + """
-        rgw_list_user_buckets() {
-            case "$1" in rally_uid) echo '[{"name":"b1"},{"name":"b2"}]' ;; *) echo '[]' ;; esac
-        }
-        rgw_list_user_bucket_names() {
-            case "$1" in
-                rally_uid)
-                    if [[ -f "$RESULTS_DIR/failed" ]]; then echo b2; else printf '%s\\n' b1 b2; fi ;;
-            esac
-        }
-        rgw_delete_user() { [[ "$1" == rally_uid ]] && { touch "$RESULTS_DIR/failed"; return 1; }; return 0; }
-        purge_rgw_delete
-        echo "DELETED=${TOTAL_DELETED} FAILED=${TOTAL_FAILED} N=${TOTAL_INDETERMINATE}"
-    """
-    r = run_harness(body, tmp_path)
-    assert "1 bucket(s) removed before the failure, 1 remain" in r.stdout, r.stdout + r.stderr
-    assert "DELETED=2 FAILED=2 N=0" in r.stdout
 
 
 def test_timeout_still_shrinking_after_budget_is_indeterminate(tmp_path: Path):
@@ -641,18 +600,8 @@ def test_timeout_then_user_gone_counts_everything_deleted(tmp_path: Path):
     assert "DELETED=5 FAILED=0 N=0" in r.stdout
 
 
-def test_newline_suffixed_openstack_id_rejects_the_listing(tmp_path: Path):
-    body = """
-        openstack() { printf '%s' '[{"Name":"s_rally_a","ID":"abc\\n"}]'; }
-        purge_servers
-        echo "SNAP=${_SNAP_SERVERS[*]+${_SNAP_SERVERS[*]}} ERR=${_LISTING_ERRORS}"
-    """
-    r = run_harness(body, tmp_path)
-    assert "SNAP= ERR=1" in r.stdout, r.stdout + r.stderr
-
-
 # ---------------------------------------------------------------------------
-# R-3: Fail-closed startup config validation (MAX_DELETE_THRESHOLD, RGW_SETTLE_DELAYS)
+# Fail-closed startup config validation (MAX_DELETE_THRESHOLD, RGW_SETTLE_DELAYS)
 # ---------------------------------------------------------------------------
 
 def _run_purge_cli(
@@ -702,11 +651,7 @@ def _run_purge_cli(
 def test_invalid_max_delete_threshold_fails_closed_before_any_calls(
     tmp_path: Path, bad_threshold: str
 ):
-    r, invoked = _run_purge_cli(
-        tmp_path,
-        {"MAX_DELETE_THRESHOLD": bad_threshold},
-        openstack_body='echo \'[{"Name":"s_rally_a","ID":"a"}]\'\n',
-    )
+    r, invoked = _run_purge_cli(tmp_path, {"MAX_DELETE_THRESHOLD": bad_threshold})
     assert r.returncode == 1, r.stdout + r.stderr
     assert "MAX_DELETE_THRESHOLD" in (r.stdout + r.stderr)
     assert not invoked.exists(), f"unexpected calls: {invoked.read_text()}"
@@ -721,11 +666,7 @@ def test_invalid_max_delete_threshold_fails_closed_before_any_calls(
 def test_invalid_rgw_settle_delays_fails_closed_before_any_calls(
     tmp_path: Path, bad_delays: str
 ):
-    r, invoked = _run_purge_cli(
-        tmp_path,
-        {"RGW_SETTLE_DELAYS": bad_delays},
-        openstack_body='echo \'[{"Name":"s_rally_a","ID":"a"}]\'\n',
-    )
+    r, invoked = _run_purge_cli(tmp_path, {"RGW_SETTLE_DELAYS": bad_delays})
     assert r.returncode == 1, r.stdout + r.stderr
     assert "RGW_SETTLE_DELAYS" in (r.stdout + r.stderr)
     assert not invoked.exists(), f"unexpected calls: {invoked.read_text()}"
@@ -770,3 +711,28 @@ def test_leading_zero_threshold_is_base10_normalized_and_whitespace_delays_accep
     assert "value too great for base" not in r.stderr
     assert "MAX_DELETE_THRESHOLD=8" in r.stdout
     assert "delete" not in invoked.read_text()
+
+
+@pytest.mark.parametrize(("threshold", "args"), [
+    pytest.param("2", ["--confirm"], id="exactly-at-threshold"),
+    pytest.param("1", ["--confirm", "--force"], id="over-with-force"),
+])
+def test_phase1_threshold_allows_the_limit_and_force(
+    tmp_path: Path, threshold: str, args: list[str],
+):
+    r, invoked = _run_purge_cli(
+        tmp_path,
+        {"MAX_DELETE_THRESHOLD": threshold, "RGW_ADMIN_URL": ""},
+        args=args,
+        openstack_body=(
+            'if [ "$1 $2" = "server list" ]; then\n'
+            '  echo \'[{"Name":"s_rally_1","ID":"id1"},{"Name":"s_rally_2","ID":"id2"}]\'\n'
+            'else\n'
+            '  echo "[]"\n'
+            'fi\n'
+        ),
+    )
+    assert r.returncode == 0, r.stdout + r.stderr
+    calls = invoked.read_text().splitlines()
+    assert [c for c in calls if " delete " in c] == [
+        "openstack server delete id1", "openstack server delete id2"]

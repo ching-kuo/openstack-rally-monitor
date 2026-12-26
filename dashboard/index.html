@@ -12,13 +12,11 @@
     <link rel="stylesheet" href="themes/default/tokens.css?v=20261026b">
     <!-- Dashboard styles, split by section; keep this order (overlays.css holds
          the responsive overrides of the other two). -->
-    <link rel="stylesheet" href="style.css?v=20261026d">
+    <link rel="stylesheet" href="style.css?v=20261226b">
     <link rel="stylesheet" href="cards.css?v=20261026c">
-    <link rel="stylesheet" href="overlays.css?v=20261026f">
+    <link rel="stylesheet" href="overlays.css?v=20261226b">
     <!-- Optional custom-theme stylesheets; absent installs 404 and fall through
-         to the defaults above. Dangling <link>s are pruned by js/theme.js
-         (pruneFailedThemeLinks) rather than an inline onerror= handler, so the
-         CSP can drop 'unsafe-inline' from script-src. -->
+         to the defaults above. -->
     <link rel="stylesheet" class="custom-theme-css" href="themes/custom/tokens.css?v=20260504a">
     <link rel="stylesheet" class="custom-theme-css" href="themes/custom/overrides.css?v=20260504a">
     <script src="vendor/chart.umd.min.js"></script>
@@ -58,7 +56,7 @@
     </header>
 
     <!-- ================================================================== -->
-    <!-- Operator Announcement Banner (rendered when state file is non-empty) -->
+    <!-- Operator Announcement Banner (shown while a record is active) -->
     <!-- ================================================================== -->
     <div id="announcementBanner" class="announcement-banner" role="region"
         aria-label="Operator announcement" hidden></div>
@@ -70,9 +68,6 @@
         <div class="section-header">
             <div class="section-heading">
                 <h2>Run Status Timeline</h2>
-                <!-- Covered span is filled by js/timeline.js from the first/last run
-                     timestamps; the dashboard does not know
-                     RALLY_RESULTS_RETENTION_DAYS so it must not hardcode "7-Day". -->
                 <span class="section-subhead" id="timelineSpan"></span>
             </div>
             <div class="section-badges">

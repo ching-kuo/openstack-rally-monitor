@@ -161,7 +161,10 @@ rally_last_run_end_timestamp = Gauge(
 
 rally_overall_success = Gauge(
     "rally_overall_success",
-    "Whether all services passed (1) or any failed (0)",
+    (
+        "1 when at least one service passed and every other one passed or was "
+        "skipped; 0 otherwise (any failed or pending, all skipped, or no data)"
+    ),
     registry=registry,
 )
 
@@ -219,21 +222,8 @@ rally_data_valid = Gauge(
 # ---------------------------------------------------------------------------
 CACHE_MAX_AGE_SECONDS: float = 60.0
 
-_summary_mtime: float = -1.0
-_summary_data: dict = {}
-_summary_cache_time: float = 0.0
-
-_cleanup_mtime: float = -1.0
-_cleanup_data: dict = {}
-_cleanup_cache_time: float = 0.0
-
-_health_mtime: float = -1.0
-_health_data: dict = {}
-_health_cache_time: float = 0.0
-
-_announce_mtime: float = -1.0
-_announce_data: dict = {}
-_announce_cache_time: float = 0.0
+# filename -> (mtime, data, time of the read)
+_file_cache: dict[str, tuple[float, dict, float]] = {}
 
 # Tracks the timestamp of the last summary we processed into labeled metrics.
 # Only when this changes do we clear and rebuild per-service/scenario gauges.
@@ -244,87 +234,53 @@ _last_applied_cleanup: dict = {}
 # ---------------------------------------------------------------------------
 # Data Loading
 # ---------------------------------------------------------------------------
-def _load_cached_json(
-    filename: str, cached_mtime: float, cached_data: dict, cached_time: float
-) -> tuple:
-    """Load a JSON file with simple mtime-based caching."""
+def _load_cached_json(filename: str, default: dict) -> dict:
+    """Load a JSON file with simple mtime-based caching.
+
+    Returns default (and counts an error) when the file cannot be read.
+    """
+    cached_mtime, cached_data, cached_time = _file_cache.get(filename, (-1.0, {}, 0.0))
     path = os.path.join(RESULTS_DIR, filename)
     try:
         mtime = os.path.getmtime(path)
         now = time.time()
         if mtime == cached_mtime and (now - cached_time) < CACHE_MAX_AGE_SECONDS:
-            return cached_data, cached_mtime, cached_time
+            return cached_data
 
         with open(path, "r", encoding="utf-8") as handle:
             data = json.load(handle)
-        return data, mtime, now
-    except (FileNotFoundError, json.JSONDecodeError, OSError):
+    except (json.JSONDecodeError, OSError):
         rally_exporter_errors_total.labels(file=filename).inc()
-        return None, cached_mtime, cached_time
+        return default
+    if data is None:  # a literal JSON null: keep the last real data cached
+        _file_cache[filename] = (mtime, cached_data, now)
+        return default
+    _file_cache[filename] = (mtime, data, now)
+    return data
 
 
 def load_latest_summary() -> dict:
     """Load the latest summary JSON file, using mtime-based caching."""
-    global _summary_mtime, _summary_data, _summary_cache_time
-    data, _summary_mtime, _summary_cache_time = _load_cached_json(
-        "latest_summary.json",
-        _summary_mtime,
-        _summary_data,
-        _summary_cache_time,
-    )
-    if data is None:
-        return {"timestamp": "none", "services": {}}
-    _summary_data = data
-    return data
+    return _load_cached_json("latest_summary.json", {"timestamp": "none", "services": {}})
 
 
 def load_cleanup_metrics() -> dict:
     """Load cleanup metrics JSON file, using mtime-based caching."""
-    global _cleanup_mtime, _cleanup_data, _cleanup_cache_time
-    data, _cleanup_mtime, _cleanup_cache_time = _load_cached_json(
-        "cleanup_metrics.json",
-        _cleanup_mtime,
-        _cleanup_data,
-        _cleanup_cache_time,
-    )
-    if data is None:
-        return {
-            "cleanup_failed": 0,
-            "orphaned_resources": {},
-            "context_orphaned_resources": {},
-            "details": {},
-            "context_details": {},
-            "rgw_scan_status": "skipped",
-            # entrypoint.sh seeds the file at boot, so missing/corrupt means
-            # the pipeline is broken: never report a healthy scan then.
-            "openstack_scan_status": "error",
-            "rgw_orphaned_users": 0,
-            "rgw_orphaned_buckets": 0,
-            "rgw_unknown_owner_orphans": 0,
-        }
-    _cleanup_data = data
-    return data
+    # init_state.sh seeds the file at boot, so missing/corrupt means the
+    # pipeline is broken: never report a healthy scan then. Every other field
+    # falls back to the .get() defaults in _apply_cleanup_metrics.
+    return _load_cached_json("cleanup_metrics.json", {"openstack_scan_status": "error"})
 
 
 def load_health() -> dict:
     """Load API health-check JSON file, using mtime-based caching.
 
     health.json is written by scripts/health_check.sh on its own ~15-minute
-    cadence, independent of the Rally summary. The entrypoint always seeds it,
-    so a missing/corrupt file is treated like the other always-present files:
-    the error counter is incremented and a benign default is returned.
+    cadence, independent of the Rally summary. init_state.sh seeds it at boot,
+    so a missing/corrupt file is an error: the counter is incremented and the
+    "unknown" default returned here sets rally_api_overall_up to 0.
     """
-    global _health_mtime, _health_data, _health_cache_time
-    data, _health_mtime, _health_cache_time = _load_cached_json(
-        "health.json",
-        _health_mtime,
-        _health_data,
-        _health_cache_time,
-    )
-    if data is None:
-        return {"overall": "unknown", "services": {}}
-    _health_data = data
-    return data
+    return _load_cached_json("health.json", {"overall": "unknown", "services": {}})
 
 
 def load_announcements() -> dict:
@@ -337,23 +293,11 @@ def load_announcements() -> dict:
     empty default silently. Corrupt JSON (or other read errors) on an existing
     file still increments the counter via _load_cached_json.
     """
-    global _announce_mtime, _announce_data, _announce_cache_time
-    path = os.path.join(RESULTS_DIR, "announcement-state.json")
-    if not os.path.exists(path):
-        # Absence is expected pre-first-post; do not count it as an error.
-        _announce_mtime = -1.0
-        _announce_data = {}
+    filename = "announcement-state.json"
+    if not os.path.exists(os.path.join(RESULTS_DIR, filename)):
+        _file_cache.pop(filename, None)
         return {"announcements": []}
-    data, _announce_mtime, _announce_cache_time = _load_cached_json(
-        "announcement-state.json",
-        _announce_mtime,
-        _announce_data,
-        _announce_cache_time,
-    )
-    if data is None:
-        return {"announcements": []}
-    _announce_data = data
-    return data
+    return _load_cached_json(filename, {"announcements": []})
 
 
 def parse_timestamp(ts: str) -> float:
@@ -381,12 +325,7 @@ _SVC_MAP: dict = {
 
 
 def _apply_cleanup_metrics(cleanup: dict) -> None:
-    """Apply cleanup orphan metrics from cleanup_metrics.json.
-
-    Called on every scrape regardless of whether the summary timestamp changed,
-    because cleanup_metrics.json has its own independent update cycle (written
-    after each test run by cleanup_monitor.sh).
-    """
+    """Apply cleanup orphan metrics from cleanup_metrics.json."""
     global _last_applied_cleanup
     if cleanup is _last_applied_cleanup:
         return
@@ -402,25 +341,21 @@ def _apply_cleanup_metrics(cleanup: dict) -> None:
     ]:
         metric.clear()
 
-    # Scenario-created (s_rally_*) orphan metrics — warning/critical severity
-    orphaned = cleanup.get("orphaned_resources", {})
-    for service, count in orphaned.items():
-        rally_cleanup_failure.labels(service=service).set(1 if count > 0 else 0)
-        rally_orphaned_resources.labels(service=service, resource_type="total").set(count)
+    for totals_key, details_key, flag_gauge, count_gauge in (
+        # Scenario-created (s_rally_*) orphans — warning/critical severity
+        ("orphaned_resources", "details",
+         rally_cleanup_failure, rally_orphaned_resources),
+        # Context-created (c_rally_*) orphans — info severity
+        ("context_orphaned_resources", "context_details",
+         rally_context_cleanup_warning, rally_context_orphaned_resources),
+    ):
+        for service, count in cleanup.get(totals_key, {}).items():
+            flag_gauge.labels(service=service).set(1 if count > 0 else 0)
+            count_gauge.labels(service=service, resource_type="total").set(count)
 
-    for resource_type, count in cleanup.get("details", {}).items():
-        svc = _SVC_MAP.get(resource_type, "unknown")
-        rally_orphaned_resources.labels(service=svc, resource_type=resource_type).set(count)
-
-    # Context-created (c_rally_*) orphan metrics — info severity
-    context_orphaned = cleanup.get("context_orphaned_resources", {})
-    for service, count in context_orphaned.items():
-        rally_context_cleanup_warning.labels(service=service).set(1 if count > 0 else 0)
-        rally_context_orphaned_resources.labels(service=service, resource_type="total").set(count)
-
-    for resource_type, count in cleanup.get("context_details", {}).items():
-        svc = _SVC_MAP.get(resource_type, "unknown")
-        rally_context_orphaned_resources.labels(service=svc, resource_type=resource_type).set(count)
+        for resource_type, count in cleanup.get(details_key, {}).items():
+            svc = _SVC_MAP.get(resource_type, "unknown")
+            count_gauge.labels(service=svc, resource_type=resource_type).set(count)
 
     rgw_scan_status = cleanup.get("rgw_scan_status", "skipped")
     rally_rgw_orphaned_users.set(cleanup.get("rgw_orphaned_users", 0))
@@ -435,10 +370,6 @@ def _apply_cleanup_metrics(cleanup: dict) -> None:
 
 def update_metrics():
     """Read latest results and update all Prometheus metrics.
-
-    Cleanup metrics (rally_cleanup_failure, rally_orphaned_resources, etc.) are
-    updated on every scrape because cleanup_metrics.json changes independently of
-    the summary timestamp (written after each run by cleanup_monitor.sh).
 
     Summary-derived labeled metrics (per-service, per-scenario) are only cleared
     and rebuilt when the summary timestamp changes, to avoid transient metric gaps.
@@ -501,6 +432,7 @@ def update_metrics():
     rally_run_duration_seconds.set(run_duration)
     started = parse_timestamp(current_ts)
     if started > 0:
+        rally_last_run_timestamp.set(started)
         rally_last_run_end_timestamp.set(started + run_duration)
 
     # If the summary timestamp hasn't changed, summary-derived labeled metrics
@@ -521,17 +453,12 @@ def update_metrics():
     ]:
         metric.clear()
 
-    # Update last run timestamp
-    ts = parse_timestamp(current_ts)
-    if ts > 0:
-        rally_last_run_timestamp.set(ts)
-
     # Per-service metrics. A run-level error means nothing was tested, so the
     # run failed even though there are no per-service results to say so.
     # "skipped" is neutral (leaves all_passed untouched), but at least one
     # service must pass so an all-skipped run is not green. Pending and
-    # unknown statuses clear all_passed (KEEP IN SYNC with run_lib.sh,
-    # announce.sh, and dashboard/js/status.js via testdata/run_status_cases.json).
+    # unknown statuses clear all_passed (KEEP IN SYNC with os_helpers.sh and
+    # dashboard/js/status.js via testdata/run_status_cases.json).
     all_passed = not run_error
     any_passed = False
     for service, data in services.items():
@@ -548,33 +475,19 @@ def update_metrics():
             if status != "skipped":
                 all_passed = False
 
-        # Per-scenario metrics
         for scenario in data.get("scenarios", []):
             name = scenario.get("name", "unknown")
-            rally_task_duration_seconds.labels(
-                service=service, scenario=name
-            ).set(scenario.get("duration", 0))
-
-            rally_task_iterations_total.labels(
-                service=service, scenario=name
-            ).set(scenario.get("iterations", 0))
-
             failures = scenario.get("failures", 0)
-            rally_task_failures_total.labels(
-                service=service, scenario=name
-            ).set(failures)
-
-            passed = 1 if failures == 0 else 0
-            rally_task_success.labels(
-                service=service, scenario=name
-            ).set(passed)
-            if not passed:
+            if failures != 0:
                 all_passed = False
-
-            sla = 1 if scenario.get("sla", False) else 0
-            rally_task_sla_passed.labels(
-                service=service, scenario=name
-            ).set(sla)
+            for gauge, value in (
+                (rally_task_duration_seconds, scenario.get("duration", 0)),
+                (rally_task_iterations_total, scenario.get("iterations", 0)),
+                (rally_task_failures_total, failures),
+                (rally_task_success, 1 if failures == 0 else 0),
+                (rally_task_sla_passed, 1 if scenario.get("sla", False) else 0),
+            ):
+                gauge.labels(service=service, scenario=name).set(value)
 
     rally_overall_success.set(1 if (all_passed and any_passed) else 0)
 

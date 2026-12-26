@@ -7,12 +7,9 @@ LABEL maintainer="infra-labs"
 LABEL description="OpenStack Rally testing and monitoring tool"
 
 ENV DEBIAN_FRONTEND=noninteractive
-ENV RALLY_DATABASE_URL=sqlite:////rally/data/rally.db
 ENV RESULTS_DIR=/results
 ENV RALLY_CONFIG_DIR=/rally/config
 
-# Create directories
-RUN mkdir -p /rally/data /rally/config /results /exporter /scripts /dashboard
 # Pin UID to 1500 so it stays stable across base image rebuilds.
 # Without -u, useradd -r picks the next available system UID which can differ
 # between python:3.12-slim, 3.13-slim, etc., causing Permission denied on
@@ -24,14 +21,9 @@ RUN mkdir -p /rally/data /rally/config /results /exporter /scripts /dashboard
 RUN useradd -r -u 1500 -s /bin/false -d /home/rally -g 0 rally
 
 # Install system deps and Python packages in a single layer.
-# docker/requirements.txt is the pip-compile lockfile generated from
-# docker/requirements.in, which holds the image's direct pins.
-# Every direct and transitive package is pinned and SHA-256-hashed, and
-# --require-hashes makes pip refuse any unpinned package or any downloaded
-# file whose hash is not in the lock. Every package is installed from a wheel
-# (--only-binary=:all:), so no C toolchain is needed.
-# docker/requirements.in explains why the OpenStack toolchain in particular
-# must stay pinned (patch_rally.py + scenario plugin names).
+# docker/requirements.txt is the hashed lockfile generated from
+# docker/requirements.in, which explains the pins. Every package is installed
+# from a wheel (--only-binary=:all:), so no C toolchain is needed.
 COPY docker/requirements.txt /tmp/requirements.txt
 RUN apt-get update && apt-get install -y --no-install-recommends \
         curl jq cron bash logrotate && \
@@ -39,7 +31,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         -r /tmp/requirements.txt && \
     rm -rf /var/lib/apt/lists/* /tmp/requirements.txt
 
-# Copy application files
 COPY rally/ /rally/config/
 COPY scripts/ /scripts/
 COPY exporter/ /exporter/
@@ -48,7 +39,6 @@ COPY dashboard/ /dashboard/
 # Patch rally openstack password generation policies
 RUN python3 /scripts/patch_rally.py
 
-# Make scripts executable
 RUN chmod +x /scripts/*.sh
 
 COPY docker/logrotate.conf /etc/logrotate.d/rally-monitor
@@ -71,7 +61,7 @@ RUN mkdir -p /dashboard/vendor && \
     echo "48444a82d4edcb5bec0f1965faacdde18d9c17db3063d042abada2f705c9f54a  /dashboard/vendor/chart.umd.min.js" | sha256sum -c -
 
 # Ownership: code and config stay root:root and not group/world-writable.
-# root runs entrypoint.sh (and sources entrypoint_config.sh/os_helpers.sh) on
+# root runs entrypoint.sh (and sources entrypoint_config.sh) on
 # every start, so a rally-writable /scripts would let the rally user escalate
 # to root on the next restart. Only the state directories are rally-owned
 # (group root, which is rally's primary group). /rally stays root-owned so
@@ -79,7 +69,7 @@ RUN mkdir -p /dashboard/vendor && \
 # Bytecode is precompiled because the runtime user cannot write __pycache__.
 RUN python3 -m compileall -q /exporter /dashboard /scripts && \
     chmod -R a+rX,go-w /rally /scripts /exporter /dashboard && \
-    mkdir -p /rally/logs /home/rally && \
+    mkdir -p /rally/data /rally/logs /results /home/rally && \
     chown rally:root /rally/data /rally/logs /results /home/rally && \
     chmod 0770 /rally/data /rally/logs /results && \
     chmod 0750 /home/rally

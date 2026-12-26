@@ -5,8 +5,15 @@
 import { escapeHtml, formatCoveredSpan } from "./format.js";
 
 export function setSpanLabel(id, records) {
-  const el = document.getElementById(id);
-  if (el) el.textContent = formatCoveredSpan(records);
+  document.getElementById(id).textContent = formatCoveredSpan(records);
+}
+
+// Append a new element holding `text` (inserted as text, never as HTML).
+export function appendText(parent, tag, className, text) {
+  const el = document.createElement(tag);
+  el.className = className;
+  el.textContent = text;
+  parent.appendChild(el);
 }
 
 // Make a non-button element behave like one for keyboard and assistive tech:
@@ -58,7 +65,7 @@ export function setRovingTabStop(cells, stop) {
 // replaceChildren drops focus to <body>.
 export function focusedKey(container) {
   const active = document.activeElement;
-  if (!active || active === container || !container.contains(active)) return null;
+  if (!active || !container.contains(active)) return null;
   return active.dataset.key ?? null;
 }
 
@@ -68,7 +75,7 @@ export function focusedKey(container) {
 export function placeRovingFocus(cells, stop, key) {
   const previous = key === null ? null : cells.find((c) => c.dataset.key === key);
   const target = setRovingTabStop(cells, previous || stop);
-  if (key !== null && target) target.focus();
+  if (key !== null) target.focus();
 }
 
 // Hover/focus tooltip markup shared by the run and health timeline cells.

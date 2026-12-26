@@ -1,6 +1,7 @@
 """HTTP-semantics tests for dashboard/serve.py: conditional requests (ETag /
-Last-Modified -> 304), gzip, HEAD, the uniform 404, header hardening, and the
-per-connection socket timeout. The allowlist itself is covered in test_serve.py.
+Last-Modified -> 304), gzip, HEAD, the uniform 404, and the per-connection
+socket timeout. The allowlist and the security headers are covered in
+test_serve.py.
 """
 import gzip
 import http.client
@@ -42,14 +43,6 @@ def history(server):
 
 
 class TestConditionalRequests:
-    def test_json_is_revalidated_not_stored(self, history):
-        base, _ = history
-        code, headers, _ = request(base, "/health_history.json")
-        assert code == 200
-        assert headers["cache-control"] == "no-cache"
-        assert headers["etag"]
-        assert headers["last-modified"]
-
     def test_matching_etag_returns_304_with_security_headers(self, history):
         base, _ = history
         _, first, _ = request(base, "/health_history.json")
@@ -158,24 +151,6 @@ class TestUniform404:
         assert existing[2] == missing[2]
 
 
-class TestHardenedHeaders:
-    def _headers(self, server):
-        base, dashboard_dir, _ = server
-        (dashboard_dir / "index.html").write_text("<html></html>")
-        return request(base, "/")[1]
-
-    def test_csp_locks_base_form_and_framing(self, server):
-        csp = self._headers(server)["content-security-policy"]
-        directives = {p.split()[0]: p.split()[1:] for p in csp.split(";") if p.strip()}
-        assert directives["base-uri"] == ["'none'"]
-        assert directives["form-action"] == ["'none'"]
-        assert directives["frame-ancestors"] == ["'none'"]
-
-    def test_legacy_xss_auditor_header_is_not_enabled(self, server):
-        # "1; mode=block" can itself be abused; modern guidance is 0 or absent.
-        assert self._headers(server).get("x-xss-protection", "0") == "0"
-
-
 def test_idle_connection_is_closed_by_socket_timeout(server, monkeypatch):
     """A client that connects and never sends a request must not pin a server
     thread forever: the handler's socket timeout closes it."""
@@ -236,14 +211,13 @@ class TestGzipCache:
         assert gzip.decompress(third) == b'{"checks": [1]}'
         assert len(compress_calls) == 2
 
-    def test_gzip_body_is_stable_across_cache_eviction(self, history, compress_calls):
+    def test_gzip_body_is_stable_across_a_restart(self, history, compress_calls):
         """The -gz ETag is strong, so the same tag must always mean the same
-        bytes; gzip's header timestamp would differ after an eviction."""
+        bytes; gzip's header timestamp would differ after a restart."""
         base, _ = history
         gz = {"Accept-Encoding": "gzip"}
         _, first_headers, first = request(base, "/health_history.json", headers=gz)
         serve._GZIP_CACHE.clear()
-        time.sleep(1.1)  # the gzip header timestamp has one-second resolution
         _, second_headers, second = request(base, "/health_history.json", headers=gz)
         assert len(compress_calls) == 2
         assert first_headers["etag"] == second_headers["etag"]
@@ -253,8 +227,8 @@ class TestGzipCache:
         assert all(call.get("mtime") == 0 for call in compress_calls)
 
     def test_reports_are_compressed_but_not_cached(self, server, compress_calls):
-        """Run reports churn with every run; caching them would evict the hot
-        dashboard entries, so only static assets and JSON are cached."""
+        """Every run adds reports, so caching them would grow memory without
+        bound; only static assets and JSON are cached."""
         base, dashboard_dir, results_dir = server
         (results_dir / "20260612T120000Z").mkdir()
         (results_dir / "20260612T120000Z" / "nova.html").write_text("<html>" + "r" * 500)

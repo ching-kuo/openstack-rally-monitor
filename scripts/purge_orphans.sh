@@ -47,9 +47,8 @@
 #
 # RadosGW orphan eligibility:
 #   - rally-owned (project ID in the provenance ledger): purged with its buckets.
-#   - unknown owner but EMPTY (project confirmed gone, 0 buckets/objects): purged.
-#     Zero data means zero loss, and Keystone implicit users self-heal, so this
-#     safely reaps pre-provenance-ledger orphans the ledger cannot vouch for.
+#   - unknown owner but EMPTY (project confirmed gone, 0 buckets/objects): purged
+#     (purge_rgw in purge_rgw.sh says why that is safe).
 #   - unknown owner WITH data: always skipped — needs a human.
 # ==============================================================================
 set -euo pipefail
@@ -101,8 +100,9 @@ _RGW_EMPTY_ORPHANS=0
 RGW_PURGE_SKIPPED=false
 
 # Phase 1 ID snapshots — populated during listing, consumed during deletion.
-# Phase 2 deletes exactly these IDs (no re-listing), ensuring the threshold
-# check applies to exactly the same set of resources that gets deleted.
+# Phase 2 deletes only these IDs, so the threshold check covers what gets
+# deleted. Exception: each RGW user's buckets are re-listed before its delete,
+# and new ones count against the threshold too (purge_rgw_delete).
 declare -a _SNAP_SERVERS=()
 declare -a _SNAP_VOLUMES=()
 declare -a _SNAP_ROUTERS=()
@@ -125,8 +125,6 @@ _RGW_PHASE2_EXTRA=0
 
 log() { echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] [purge-orphans] $*"; }
 
-# Write a JSON audit record of the deletion run to RESULTS_DIR.
-# Records the Phase 1 snapshot (found IDs) and deletion outcome (deleted/failed counts).
 # The audit file is named purge_audit_<timestamp>.json to preserve history.
 write_audit_log() {
     local ts found_in_listing="$1" deleted="$2" failed="$3"
@@ -155,7 +153,6 @@ write_audit_log() {
     rgw_users_json=$(_arr_to_json "${_SNAP_RGW_USERS[@]+"${_SNAP_RGW_USERS[@]}"}")
     rgw_buckets_json=$(_pairs_to_json "${_SNAP_RGW_BUCKETS[@]+"${_SNAP_RGW_BUCKETS[@]}"}")
 
-    # Sanitize filename: colons in ISO timestamp → hyphens.
     local safe_ts="${ts//:/-}"
     local audit_file="${RESULTS_DIR}/purge_audit_${safe_ts}.json"
     local audit_tmp="${audit_file}.tmp"
@@ -219,7 +216,6 @@ write_audit_log() {
     log "Audit log written to ${audit_file}"
 }
 
-# Delete a single resource by ID, updating TOTAL_DELETED / TOTAL_FAILED.
 _delete_resource() {
     local label="$1" id="$2"; shift 2
     if "$@" "$id" 2>/dev/null; then
@@ -368,7 +364,6 @@ purge_users_delete() {
 }
 
 purge_projects() {
-    # Projects are global in Keystone; match by name prefix only.
     _list_orphans "Projects" _SNAP_PROJECTS keystone openstack project list
 }
 purge_projects_delete() {
@@ -382,18 +377,15 @@ purge_projects_delete() {
 # Run interlock with run_tests.sh (fd 200, as in run_tests.sh main)
 # --------------------------------------------------------------------------
 # --confirm: hold the lock for the rest of the script, or refuse (exit 4).
-# Opened READ-ONLY (flock(2) takes an exclusive lock on an O_RDONLY fd):
-# opening it for writing would create it root-owned with the default 0644
-# when an operator runs this as root, after which the rally user's cron
-# run_tests.sh could no longer open it and every scheduled run would die.
-# entrypoint.sh pre-creates it at boot (root-owned, mode 0660, so rally writes
-# it through GID 0), so a missing file is abnormal -- and proceeding
-# unlocked would let a cron run create and take it mid-purge. Missing or
-# unopenable both mean we cannot hold the lock: refuse (fail closed).
+# Opened READ-ONLY (flock(2) takes an exclusive lock on an O_RDONLY fd), so
+# this never creates the file. init_state.sh creates it at boot, so a missing
+# file is abnormal -- and proceeding unlocked would let a cron run create and
+# take it mid-purge. Missing or unopenable both mean we cannot hold the lock:
+# refuse (fail closed).
 acquire_run_lock() {
     if [[ ! -e "${RALLY_RUN_LOCK_FILE}" ]]; then
         log "ABORTED: run lock ${RALLY_RUN_LOCK_FILE} is missing, so a test run could start mid-purge."
-        log "entrypoint.sh creates it at boot; restart the container (or create it as the rally user) and retry."
+        log "init_state.sh creates it at boot; restart the container (or create it as the rally user) and retry."
         exit 4
     fi
     if ! { exec 200<"${RALLY_RUN_LOCK_FILE}"; } 2>/dev/null; then
@@ -437,8 +429,6 @@ validate_config() {
 main() {
     validate_config
 
-    # Phase 1: listing pass — never deletes anything.
-    # Populates ID snapshots and TOTAL_FOUND for threshold enforcement.
     _LISTING_ERRORS=0
     if $CONFIRM; then
         acquire_run_lock
@@ -478,8 +468,6 @@ main() {
         return 0
     fi
 
-    # Abort if any Phase 1 list calls failed — the count may be too low to
-    # trust the threshold check.
     if [[ "${_LISTING_ERRORS}" -gt 0 ]]; then
         log "ABORTED: ${_LISTING_ERRORS} resource list call(s) failed during Phase 1."
         log "The resource count may be under-reported; cannot safely enforce threshold."
@@ -487,16 +475,12 @@ main() {
         exit 3
     fi
 
-    # Safety check: abort if total found exceeds threshold unless --force is set.
-    # This check happens BEFORE Phase 2 so no resources are deleted if aborted.
     if [[ "${TOTAL_FOUND}" -gt "${MAX_DELETE_THRESHOLD}" ]] && ! $FORCE; then
         log "ABORTED: Found ${TOTAL_FOUND} resources, which exceeds MAX_DELETE_THRESHOLD=${MAX_DELETE_THRESHOLD}."
         log "Pass --force to override, or investigate why so many orphans exist."
         exit 2
     fi
 
-    # Phase 2: deletion pass — uses only the IDs snapshotted in Phase 1.
-    # No new listing occurs; the set being deleted matches exactly what was counted.
     log "Phase 2: deleting ${TOTAL_FOUND} orphaned Rally resources (from Phase 1 snapshot)..."
     log "Matching by name prefix (s_rally_*, c_rally_*) across all projects."
     local found_in_listing="${TOTAL_FOUND}"
@@ -521,18 +505,16 @@ main() {
 
     write_audit_log "${found_in_listing}" "${TOTAL_DELETED}" "${TOTAL_FAILED}"
 
-    # Refresh cleanup metrics so the dashboard and Prometheus reflect the new state
     if [[ -x "/scripts/cleanup_monitor.sh" ]]; then
         log "Refreshing cleanup metrics..."
         /scripts/cleanup_monitor.sh || true
     fi
 
-    # Exit non-zero if any deletions failed
     if $RGW_PURGE_SKIPPED; then
         exit 1
     fi
-    # An `if`, not `[[ ]] && exit 1`: as main's last command the latter made
-    # every fully successful --confirm run exit 1.
+    # An `if`, not `[[ ]] && exit 1`: as main's last command the latter would
+    # make every fully successful --confirm run exit 1.
     if [[ "${TOTAL_FAILED}" -gt 0 || "${TOTAL_INDETERMINATE}" -gt 0 ]]; then
         exit 1
     fi

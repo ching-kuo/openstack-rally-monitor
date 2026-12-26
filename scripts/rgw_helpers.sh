@@ -33,16 +33,6 @@ rgw_log() {
     fi
 }
 
-# Progress messages for operators: stdout via the caller's log() when defined
-# (run_tests.sh), unlike rgw_log's stderr diagnostics.
-rgw_info() {
-    if declare -F log >/dev/null 2>&1; then
-        log "$@"
-    else
-        echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] [rgw] $*"
-    fi
-}
-
 rgw_available() {
     [[ -n "${RGW_ADMIN_URL:-}" && -n "${RGW_ACCESS_KEY:-}" && -n "${RGW_SECRET_KEY:-}" ]]
 }
@@ -71,12 +61,7 @@ rgw_curl() {
     local base_url="${RGW_ADMIN_URL%/}"
     # Strip trailing /admin if present so we don't double it.
     base_url="${base_url%/admin}"
-    local url
-    if [[ "${path}" == /* ]]; then
-        url="${base_url}/admin${path}"
-    else
-        url="${base_url}/admin/${path}"
-    fi
+    local url="${base_url}/admin${path}"
 
     local query=""
     local pair key value
@@ -154,14 +139,12 @@ rgw_implicit_project_id() {
 
 rgw_list_implicit_users() {
     local marker=""
-    rgw_log "DEBUG: listing implicit-tenant users from RGW"
     while :; do
         local -a query_args=("list=true" "format=json" "max-entries=${RGW_PAGE_SIZE}")
         [[ -n "${marker}" ]] && query_args+=("marker=${marker}")
 
         local body="" http_code="000"
         if ! rgw_curl body http_code GET "/user" "${query_args[@]}"; then
-            rgw_log "DEBUG: rgw_curl failed for user listing (http_code=${http_code})"
             return 1
         fi
 
@@ -221,7 +204,6 @@ rgw_list_user_buckets() {
 
         local body="" http_code="000"
         if ! rgw_curl body http_code GET "/bucket" "${query_args[@]}"; then
-            rgw_log "DEBUG: rgw_curl failed for bucket listing uid=${uid} (http_code=${http_code})"
             rm -f "${merged_file}"
             return 1
         fi
@@ -433,9 +415,6 @@ rgw_list_keystone_project_ids() {
     python3 "${RGW_HELPERS_DIR}/keystone_projects.py"
 }
 
-# Pre-fetch all Keystone project IDs into a temp file for the bulk anti-join
-# in rgw_find_orphaned_users, which falls back to per-project lookups if this
-# fails.
 _RGW_KEYSTONE_PROJECTS_FILE=""
 
 rgw_prefetch_keystone_projects() {
@@ -543,22 +522,22 @@ rgw_find_orphaned_users() {
 # Keystone lookup. Only users whose project ID is in the provenance ledger
 # (rgw_classify_owner == rally_owned) are deleted, with their buckets via
 # purge-data (see rgw_delete_user). Unknown-owner orphans are never touched;
-# purge_orphans.sh is the manual tool for those.
+# purge_orphans.sh is the manual tool for those. The caller must define log().
 auto_purge_rgw() {
     rgw_available || return 0
 
-    rgw_info "Auto-purging rally-owned RGW orphans..."
+    log "Auto-purging rally-owned RGW orphans..."
 
     local orphans_file
     orphans_file=$(mktemp)
     if ! rgw_find_orphaned_users > "${orphans_file}"; then
-        rgw_info "WARNING: RGW orphan scan failed; skipping auto-purge"
+        log "WARNING: RGW orphan scan failed; skipping auto-purge"
         rm -f "${orphans_file}"
         return 0
     fi
 
     if [[ "${RGW_LAST_FIND_ERRORS}" -gt 0 ]]; then
-        rgw_info "WARNING: RGW scan had ${RGW_LAST_FIND_ERRORS} error(s); skipping auto-purge (fail-closed)"
+        log "WARNING: RGW scan had ${RGW_LAST_FIND_ERRORS} error(s); skipping auto-purge (fail-closed)"
         rm -f "${orphans_file}"
         return 0
     fi
@@ -574,12 +553,12 @@ auto_purge_rgw() {
         if rgw_delete_user "${uid}" true; then rc=0; else rc=$?; fi
         case "${rc}" in
             0)
-                rgw_info "  RGW user ${uid}: deleted (with its buckets)"
+                log "  RGW user ${uid}: deleted (with its buckets)"
                 purged=$((purged + 1))
                 ;;
-            2) rgw_info "  RGW user ${uid}: already absent; nothing deleted" ;;
+            2) log "  RGW user ${uid}: already absent; nothing deleted" ;;
             *)
-                rgw_info "  RGW user ${uid}: deletion FAILED"
+                log "  RGW user ${uid}: deletion FAILED"
                 failed=$((failed + 1))
                 ;;
         esac
@@ -587,5 +566,5 @@ auto_purge_rgw() {
 
     rm -f "${orphans_file}"
 
-    rgw_info "RGW auto-purge complete: purged=${purged} failed=${failed} skipped_unknown=${skipped}"
+    log "RGW auto-purge complete: purged=${purged} failed=${failed} skipped_unknown=${skipped}"
 }

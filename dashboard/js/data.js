@@ -89,8 +89,8 @@ export async function fetchAll(timeoutMs = FETCH_TIMEOUT_MS) {
     announcements: announcements.data,
     runState: runState.data,
     // A 404 clears the banner / run chip; any other failure keeps the last copy.
-    announcementsMissing: Boolean(announcements.missing),
-    runStateMissing: Boolean(runState.missing),
+    announcementsMissing: announcements.missing,
+    runStateMissing: runState.missing,
     config: config.data,
     // results.json is the one file every install has; it decides whether the
     // page shows the "can't reach server" chip.

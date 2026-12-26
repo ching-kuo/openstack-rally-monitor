@@ -1,17 +1,17 @@
 """Run snippets against the dashboard's JavaScript under node.
 
 The ES modules (dashboard/js/) touch the DOM only when a render function is
-called, never at import time (main.js, the entry point, is the one exception
-and is not imported here), so a test imports exactly the functions it needs.
-Render functions run against FAKE_DOM, a minimal stand-in for `document`.
+called, never at import time (main.js, the entry point, is the one exception:
+importing it boots the dashboard), so a test imports exactly the functions it
+needs. Render functions run against FAKE_DOM, a minimal stand-in for `document`.
 
-report.js is a classic script that calls initReport() at load time, so it
-cannot be loaded under node; extract_function() pulls a self-contained
-function out of it by source and run_script() evaluates it.
+report.js is a classic script; run_script() evaluates its source together with
+a snippet (it renders nothing without a `document`).
 """
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -26,8 +26,11 @@ UTC_EN = {"TZ": "UTC", "LANG": "en_US.UTF-8", "PATH": "/usr/bin:/bin"}
 # A promise that never settles, for stalled-fetch stubs.
 NEVER = "new Promise(() => {})"
 
-# Without node the suites skip rather than fail.
-requires_node = pytest.mark.skipif(NODE is None, reason="node not available")
+# Without node the suites skip locally but fail in CI (_run_node asserts it), so
+# the dashboard JS can never go untested there.
+requires_node = pytest.mark.skipif(
+    NODE is None and not os.environ.get("CI"), reason="node not available"
+)
 
 # Just enough of the DOM for the render functions: elements keep their
 # children, attributes, listeners and class list; getElementById creates an
@@ -56,7 +59,6 @@ class FakeElement {
     this.append(...cs);
   }
   setAttribute(k, v) { this.attrs[k] = String(v); }
-  getAttribute(k) { return this.attrs[k] ?? null; }
   removeAttribute(k) { delete this.attrs[k]; }
   addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
   dispatch(type, event = {}) {
@@ -81,11 +83,10 @@ class FakeElement {
   getContext() { return {}; }
 }
 const els = {};
-const docListeners = {};
 globalThis.document = {
   getElementById: (id) => (els[id] ||= Object.assign(new FakeElement("div"), { inPage: true })),
   createElement: (tag) => new FakeElement(tag),
-  addEventListener: (type, fn) => { (docListeners[type] ||= []).push(fn); },
+  addEventListener: () => {},
   querySelectorAll: () => [],
   activeElement: null,
   hidden: false,
@@ -97,10 +98,11 @@ globalThis.window = {
   history: { replaceState: (_s, _t, url) => replacedUrls.push(url) },
   addEventListener: () => {},
 };
+globalThis.matchMedia = () => ({ matches: false });
 globalThis.getComputedStyle = () => ({ getPropertyValue: () => "#123456" });
 const chartConfigs = [];
 globalThis.Chart = class {
-  constructor(_ctx, config) { this.config = config; chartConfigs.push(config); }
+  constructor(_ctx, config) { chartConfigs.push(config); }
   destroy() {}
 };
 """
@@ -113,6 +115,7 @@ def imports(module: str, *names: str) -> str:
 
 
 def _run_node(args: list[str], env: dict[str, str] | None) -> str:
+    assert NODE is not None, "node must be on PATH in CI"
     result = subprocess.run(
         [NODE, *args], capture_output=True, text=True, check=False, env=env,
     )
@@ -137,22 +140,6 @@ def assert_cases(cases: list[tuple[str, object]], out: list) -> None:
     mismatch names the failing case ids rather than list positions."""
     assert len(out) == len(cases), f"{len(cases)} cases but {len(out)} results"
     assert dict(zip([case_id for case_id, _ in cases], out)) == dict(cases)
-
-
-def extract_function(path: Path, name: str) -> str:
-    """The source of `function name(...) {...}` in `path`, by brace matching
-    (the function must not contain braces inside strings or comments)."""
-    src = path.read_text()
-    start = src.index(f"function {name}(")
-    depth = 0
-    for i in range(src.index("{", start), len(src)):
-        if src[i] == "{":
-            depth += 1
-        elif src[i] == "}":
-            depth -= 1
-            if depth == 0:
-                return src[start:i + 1]
-    raise AssertionError(f"could not brace-match {name}")
 
 
 def run_json(snippet: str, env: dict[str, str] | None = None):

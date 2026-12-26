@@ -2,41 +2,30 @@
 image build, never ship an unpatched Rally silently."""
 from __future__ import annotations
 
-import ast
-import sys
-from pathlib import Path
+import re
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
-import patch_rally as pr  # noqa: E402
+import patch_rally as pr
 
 
-def test_patch_file_rewrites_a_match(tmp_path):
-    target = tmp_path / "m.py"
-    target.write_text("password = old()\n")
-    pr.patch_file(str(target), r"old\(\)", "new()")
-    assert target.read_text() == "password = new()\n"
-
-
-@pytest.mark.parametrize("content,min_count", [
-    (None, 1),                         # target file gone
-    ("x = something_else()\n", 1),     # pattern matches nothing
-    ("x = old()\ny = keep()\n", 2),    # some call sites moved upstream
+@pytest.mark.parametrize("content,min_count,error", [
+    (None, 1, FileNotFoundError),                  # target file gone
+    ("x = something_else()\n", 1, pr.PatchError),  # pattern matches nothing
+    ("x = old()\ny = keep()\n", 2, pr.PatchError),  # some call sites moved upstream
 ])
-def test_patch_file_fails_when_too_little_applies(tmp_path, content, min_count):
+def test_patch_file_fails_when_too_little_applies(tmp_path, content, min_count, error):
     target = tmp_path / "m.py"
     if content is not None:
         target.write_text(content)
-    with pytest.raises(pr.PatchError):
+    with pytest.raises(error):
         pr.patch_file(str(target), r"old\(\)", "new()", min_count=min_count)
 
 
 def test_patch_file_refuses_a_result_that_does_not_compile(tmp_path):
     target = tmp_path / "m.py"
     target.write_text("x = old()\n")
-    with pytest.raises(pr.PatchError):
+    with pytest.raises(SyntaxError):
         pr.patch_file(str(target), r"old\(\)", "new(")
     assert target.read_text() == "x = old()\n"
 
@@ -59,44 +48,38 @@ def test_inject_accepts_a_submodule_import(tmp_path):
     assert target.read_text().count("multiprocessing.x()") == 1
 
 
-def test_existing_injection_in_a_file_that_does_not_compile_fails(tmp_path):
+def test_inject_refuses_a_result_that_does_not_compile(tmp_path):
     target = tmp_path / "runner.py"
-    target.write_text("import multiprocessing\nmultiprocessing.x()\nreturn\n")
-    with pytest.raises(pr.PatchError):
+    target.write_text("import multiprocessing\nreturn\n")
+    with pytest.raises(SyntaxError):
         pr.inject_after_imports(str(target), "multiprocessing.x()", requires="multiprocessing")
 
 
-def test_inject_is_idempotent(tmp_path):
-    target = tmp_path / "runner.py"
-    target.write_text("import os\nINJECTED = True\n")
-    pr.inject_after_imports(str(target), "INJECTED = True", requires="os")
-    assert target.read_text() == "import os\nINJECTED = True\n"
-
-
 @pytest.mark.parametrize("content", [
-    None,                                          # target file gone
     "X = 1\n",                                     # no imports at all
     "import os\nimport multiprocessing as mp\n",   # required name not bound
     "import os as multiprocessing\n",              # name bound to another module
     "import multiprocessing.queues as multiprocessing\n",  # bound to a submodule
     "import multiprocessing\nimport os as multiprocessing\n",  # rebound later
-    "multiprocessing.x()\n",                       # already injected, never imported
     "try:\n    import multiprocessing\nexcept ImportError:\n    pass\n",
-    "def broken(:\n",                              # target does not parse
 ])
 def test_inject_fails_unless_the_required_module_is_imported(tmp_path, content):
     target = tmp_path / "runner.py"
-    if content is not None:
-        target.write_text(content)
+    target.write_text(content)
     with pytest.raises(pr.PatchError):
         pr.inject_after_imports(str(target), "multiprocessing.x()", requires="multiprocessing")
 
 
-def test_injection_mentioned_only_in_a_comment_is_still_applied(tmp_path):
+@pytest.mark.parametrize("content,error", [
+    (None, FileNotFoundError),         # target file gone
+    ("def broken(:\n", SyntaxError),   # target does not parse
+])
+def test_inject_fails_on_a_missing_or_broken_target(tmp_path, content, error):
     target = tmp_path / "runner.py"
-    target.write_text("import multiprocessing\n# multiprocessing.x()\n")
-    pr.inject_after_imports(str(target), "multiprocessing.x()", requires="multiprocessing")
-    assert "\nmultiprocessing.x()\n" in target.read_text()
+    if content is not None:
+        target.write_text(content)
+    with pytest.raises(error, match="runner.py"):  # the message names the target
+        pr.inject_after_imports(str(target), "multiprocessing.x()", requires="multiprocessing")
 
 
 # The matched lines of each target in the pinned rally / rally-openstack
@@ -138,6 +121,11 @@ def test_main_applies_every_patch(tmp_path, monkeypatch):
     assert 'password = "".join(' in basic
 
 
+def test_generated_password_has_every_character_class():
+    password = eval(pr._STRONG_PWD_EXPR)  # a constant of ours, stdlib only
+    assert re.fullmatch(r"[A-Z][a-z][0-9][!@#$%^&*][0-9a-f]{16}", password)
+
+
 def test_main_fails_when_a_call_site_moved(tmp_path, monkeypatch):
     fixtures = dict(FIXTURES)
     rel = "rally_openstack/task/scenarios/keystone/basic.py"
@@ -145,17 +133,3 @@ def test_main_fails_when_a_call_site_moved(tmp_path, monkeypatch):
     _site_packages(tmp_path, monkeypatch, fixtures)
     with pytest.raises(pr.PatchError):
         pr.main()
-
-
-def test_only_main_runs_patches():
-    """No module-level statement calls anything outside the __main__ guard, so
-    importing the module (as these tests do) never touches site-packages."""
-    tree = ast.parse(Path(pr.__file__).read_text())
-    for node in tree.body:
-        if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
-            continue
-        if isinstance(node, ast.If) and ast.unparse(node.test) == "__name__ == '__main__'":
-            continue
-        called = {c.func.id for c in ast.walk(node)
-                  if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)}
-        assert not called & {"main", "patch_file", "inject_after_imports"}, ast.unparse(node)

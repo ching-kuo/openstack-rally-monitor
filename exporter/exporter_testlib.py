@@ -1,8 +1,10 @@
 """Shared builders for the exporter test modules (not a test file)."""
+import json
 import time
 
 from prometheus_client import generate_latest
 
+import rally_exporter as exporter
 from metrics_common import registry
 
 
@@ -61,12 +63,9 @@ def make_health(overall="up", services=None):
     return {"timestamp": iso_offset(0), "overall": overall, "services": services}
 
 
-def make_announcement(rec_type="incident", effective_from=None, expires_at=None,
-                      rec_id="incident-1", body="x"):
+def make_announcement(rec_type="incident", expires_at=None):
     """Build a single announcement record (only enum-relevant fields matter)."""
-    rec = {"id": rec_id, "type": rec_type, "body": body, "created_at": "2024-01-01T00:00:00Z"}
-    if effective_from is not None:
-        rec["effective_from"] = effective_from
+    rec = {"id": "incident-1", "type": rec_type, "body": "x", "created_at": "2024-01-01T00:00:00Z"}
     if expires_at is not None:
         rec["expires_at"] = expires_at
     return rec
@@ -75,6 +74,20 @@ def make_announcement(rec_type="incident", effective_from=None, expires_at=None,
 def iso_offset(seconds):
     """ISO 8601 UTC timestamp `seconds` from now (negative = past)."""
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + seconds))
+
+
+def scrape(results_dir, summary=None, cleanup=None, health=None):
+    """Write the given result files, drop the file cache (a rewrite within the
+    mtime resolution would look unchanged) and run one update_metrics()."""
+    for name, data in (
+        ("latest_summary.json", summary),
+        ("cleanup_metrics.json", cleanup),
+        ("health.json", health),
+    ):
+        if data is not None:
+            (results_dir / name).write_text(json.dumps(data))
+    exporter._file_cache.clear()
+    exporter.update_metrics()
 
 
 def metrics_output():

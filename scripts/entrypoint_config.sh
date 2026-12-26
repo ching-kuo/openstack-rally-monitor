@@ -69,7 +69,7 @@ normalize_port() {
     _normalize_bounded_decimal "${1-}" 1 65535 "${2:-Port}"
 }
 
-# Day counts never stop the container on a number that used to run: an
+# Day counts are never fatal, so a bad one cannot crash-loop the container: an
 # out-of-range value is clamped into <min>..36500 with a warning (only a
 # non-number fails, and callers wrap that in or_default -> default).
 # Usage: _clamp_days <raw> <min> <label>
@@ -94,7 +94,7 @@ _clamp_days() {
     printf '%d\n' "$((10#${normalized}))"
 }
 
-# UPTIME_WINDOW_DAYS: 0 used to run with an empty window (null uptime).
+# UPTIME_WINDOW_DAYS: 0 would be an empty window (null uptime).
 normalize_days() {
     _clamp_days "${1-}" 1 "${2:-Days}"
 }
@@ -151,12 +151,10 @@ check_os_credentials() {
         || _entrypoint_config_log WARNING "OS_AUTH_URL is still the env.sample placeholder"
     [[ "${OS_PASSWORD}" != "changeme" ]] \
         || _entrypoint_config_log WARNING "OS_PASSWORD is still the env.sample placeholder"
-    return 0
 }
 
 # Convert a validated minute interval to a cron expression. Intervals of at
-# least one hour that are not whole hours retain the historical round-up policy.
-# Standard output is reserved exclusively for the expression.
+# least one hour are rounded up to whole hours, with a warning. Standard output is reserved exclusively for the expression.
 make_cron_schedule() {
     local minutes rounded hours
 

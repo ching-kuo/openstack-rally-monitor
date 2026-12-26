@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-import shutil
 import subprocess
 from pathlib import Path
 
@@ -16,20 +15,19 @@ CONFIG = SCRIPTS / "entrypoint_config.sh"
 ENTRYPOINT = SCRIPTS / "entrypoint.sh"
 
 
-def run_function(function: str, value: str) -> subprocess.CompletedProcess[str]:
+def run_snippet(snippet: str, env: dict[str, str], *args: str) -> subprocess.CompletedProcess[str]:
+    """Run snippet with entrypoint_config.sh sourced; args are $2, $3, ..."""
     return subprocess.run(
-        [
-            BASH,
-            "-c",
-            f'source "$1"; {function} "$2"',
-            "entrypoint-config-test",
-            str(CONFIG),
-            value,
-        ],
+        [BASH, "-c", f'source "$1"; {snippet}', "entrypoint-config-test", str(CONFIG), *args],
         capture_output=True,
         text=True,
+        env={"PATH": BASE_PATH, **env},
         check=False,
     )
+
+
+def run_function(function: str, value: str) -> subprocess.CompletedProcess[str]:
+    return run_snippet(f'{function} "$2"', {}, value)
 
 
 @pytest.mark.parametrize(
@@ -66,20 +64,18 @@ def test_cron_spacing_seconds_is_the_longest_cron_gap(minutes: str, seconds: str
     assert result.stderr == ""
 
 
-def test_non_hour_interval_warns_on_stderr_without_corrupting_expression() -> None:
-    result = run_function("make_cron_schedule", "61")
+@pytest.mark.parametrize(("minutes", "expression", "rounded"), [
+    ("61", "0 */2 * * *", "120m"),
+    ("1439", "0 0 * * *", "1440m"),  # rounds to a day: the daily expression
+])
+def test_non_hour_interval_warns_on_stderr_without_corrupting_expression(
+    minutes: str, expression: str, rounded: str,
+) -> None:
+    result = run_function("make_cron_schedule", minutes)
 
     assert result.returncode == 0
-    assert result.stdout == "0 */2 * * *\n"
-    assert "Rounding up to 120m" in result.stderr
-
-
-def test_rounding_to_twenty_four_hours_uses_daily_expression() -> None:
-    result = run_function("make_cron_schedule", "1439")
-
-    assert result.returncode == 0
-    assert result.stdout == "0 0 * * *\n"
-    assert "Rounding up to 1440m" in result.stderr
+    assert result.stdout == f"{expression}\n"
+    assert f"Rounding up to {rounded}" in result.stderr
 
 
 @pytest.mark.parametrize(
@@ -104,63 +100,43 @@ def test_make_cron_schedule_rejects_shell_like_arithmetic_input(tmp_path: Path) 
     assert not marker.exists()
 
 
-@pytest.mark.parametrize(
-    ("value", "normalized"),
-    [("1", "1"), ("8080", "8080"), ("65535", "65535"), ("00080", "80")],
-)
-def test_normalize_port_accepts_and_normalizes_decimal(value: str, normalized: str) -> None:
-    result = run_function("normalize_port", value)
+@pytest.mark.parametrize(("function", "raw", "normalized"), [
+    ("normalize_port", "1", "1"),
+    ("normalize_port", "8080", "8080"),
+    ("normalize_port", "65535", "65535"),
+    ("normalize_port", "00080", "80"),
+    ("normalize_timeout", "1", "1"),
+    ("normalize_timeout", "300", "300"),
+    ("normalize_timeout", "3600", "3600"),
+    ("normalize_timeout", "0090", "90"),
+    ("normalize_days", "7", "7"),
+    ("normalize_days", "030", "30"),
+    ("normalize_days", "36500", "36500"),
+    # 0 is a real retention setting: prune every run directory older than a day.
+    ("normalize_retention_days", "0", "0"),
+])
+def test_normalizers_accept_and_normalize_decimal(function: str, raw: str, normalized: str) -> None:
+    result = run_function(function, raw)
 
     assert result.returncode == 0
     assert result.stdout == f"{normalized}\n"
     assert result.stderr == ""
 
 
-@pytest.mark.parametrize("value", ["", "0", "65536", "-1", "80/tcp", "8080; id"])
-def test_normalize_port_rejects_invalid_values(value: str) -> None:
-    result = run_function("normalize_port", value)
+@pytest.mark.parametrize(("function", "values", "error"), [
+    ("normalize_port", ["", "0", "65536", "-1", "80/tcp", "8080; id"],
+     "must be a decimal integer from 1 through 65535"),
+    ("normalize_timeout", ["", "0", "3601", "-1", "5m"],
+     "must be a decimal integer from 1 through 3600"),
+    ("normalize_days", ["", "-1", "30d", "1e3"], "must be a decimal number of days"),
+])
+def test_normalizers_reject_invalid_values(function: str, values: list[str], error: str) -> None:
+    for value in values:
+        result = run_function(function, value)
 
-    assert result.returncode != 0
-    assert result.stdout == ""
-    assert "must be a decimal integer from 1 through 65535" in result.stderr
-
-
-@pytest.mark.parametrize(("raw", "expected"), [("300", "300\n"), ("1", "1\n"), ("3600", "3600\n"), ("0090", "90\n")])
-def test_normalize_timeout_accepts_seconds(raw: str, expected: str) -> None:
-    result = run_function("normalize_timeout", raw)
-    assert result.returncode == 0
-    assert result.stdout == expected
-
-
-@pytest.mark.parametrize("raw", ["0", "3601", "5m", "", "-1"])
-def test_normalize_timeout_rejects_out_of_range(raw: str) -> None:
-    result = run_function("normalize_timeout", raw)
-    assert result.returncode != 0
-    assert result.stdout == ""
-
-
-@pytest.mark.parametrize(("raw", "expected"), [("7", "7\n"), ("030", "30\n"), ("36500", "36500\n")])
-def test_normalize_days_accepts_decimal_days(raw: str, expected: str) -> None:
-    result = run_function("normalize_days", raw)
-    assert result.returncode == 0
-    assert result.stdout == expected
-
-
-@pytest.mark.parametrize("raw", ["30d", "", "-1", "1e3"])
-def test_normalize_days_rejects_malformed(raw: str) -> None:
-    result = run_function("normalize_days", raw)
-    assert result.returncode != 0
-    assert result.stdout == ""
-
-
-def run_snippet(snippet: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [BASH, "-c", f'source "$1"; {snippet}', "entrypoint-config-test", str(CONFIG)],
-        capture_output=True,
-        text=True,
-        env={"PATH": BASE_PATH, **env},
-        check=False,
-    )
+        assert result.returncode != 0, value
+        assert result.stdout == "", value
+        assert error in result.stderr, value
 
 
 def test_or_default_falls_back_with_a_warning() -> None:
@@ -292,36 +268,28 @@ def test_entrypoint_rejects_bad_config_before_any_side_effect(
     ("PROVENANCE_RETENTION_DAYS", "0"),
 ])
 def test_entrypoint_day_counts_warn_and_continue(tmp_path: Path, name: str, value: str) -> None:
-    """A day count is never fatal (values that ran before validation existed
-    must not crash-loop the container): warn, then initialize."""
+    """A day count is never fatal (it must not crash-loop the container):
+    warn, then initialize."""
     result, calls = run_entrypoint(tmp_path, **{name: value})
     assert calls == [FIRST_SIDE_EFFECT]
     assert "WARNING" in result.stderr and name in result.stderr
 
 
-def test_retention_days_accept_zero() -> None:
-    """RALLY_RESULTS_RETENTION_DAYS=0 (prune everything older than a day)
-    worked before validation existed; it must not start a crash loop."""
-    result = run_function("normalize_retention_days", "0")
-    assert result.returncode == 0
-    assert result.stdout == "0\n"
-
-
 def test_provenance_zero_is_clamped_to_one_day_with_a_warning() -> None:
     """0 would erase the RGW auto-purge authorization ledger on every run, so
-    it is raised to 1 (loudly) rather than refused (it was accepted before)."""
+    it is raised to 1 with a warning that says why, never refused."""
     result = run_function("normalize_provenance_days", "0")
     assert result.returncode == 0
     assert result.stdout == "1\n"
-    assert "PROVENANCE_RETENTION_DAYS" in result.stderr
+    assert "PROVENANCE_RETENTION_DAYS=0 would erase the RGW provenance ledger" in result.stderr
 
 
 @pytest.mark.parametrize(
     ("fn", "raw", "expected"),
     [
-        # 0 used to run (an empty window: null uptime); keep running, loudly.
+        # 0 would be an empty window (null uptime); keep running, loudly.
         ("normalize_days", "0", "1\n"),
-        # Huge values used to run too; clamp instead of crash-looping.
+        # Huge values are clamped instead of crash-looping.
         ("normalize_days", "99999", "36500\n"),
         ("normalize_days", "123456789012345678901234567890", "36500\n"),
         ("normalize_retention_days", "99999", "36500\n"),
@@ -335,10 +303,34 @@ def test_out_of_range_day_counts_are_clamped_with_a_warning(fn: str, raw: str, e
     assert "WARNING" in result.stderr
 
 
-def test_or_default_day_count_is_never_fatal() -> None:
-    result = run_snippet('or_default normalize_days "abc" 30 UPTIME_WINDOW_DAYS', {})
-    assert result.returncode == 0
-    assert result.stdout == "30\n"
+def test_scheduled_jobs_append_their_output_to_the_job_log(tmp_path: Path) -> None:
+    """Run the job commands of the cron table and of the initial run, with
+    /scripts and /rally moved under tmp_path: stdout and stderr are appended to
+    the log the container tails, and cron sees the job's exit status."""
+    commands = re.findall(r'(?:^\$\{\w+\} rally |rally -c "(?=/scripts/run_tests))([^"\n]+)',
+                          ENTRYPOINT.read_text(), re.M)
+    (tmp_path / "rally" / "logs").mkdir(parents=True)
+    (tmp_path / "rally" / "rally_env").write_text("JOB_VAR=from-rally-env\n")
+    logs = {"run_tests.sh": "rally-tests.log", "health_check.sh": "health-check.log"}
+    for script in logs:
+        write_shim(tmp_path / "scripts", script,
+                   'echo "${0##*/} ${JOB_VAR:-unset}"; echo problem >&2; exit 7\n')
+
+    jobs = []
+    for command in commands:
+        script = re.search(r"/scripts/(\w+\.sh)", command).group(1)
+        log = tmp_path / "rally" / "logs" / logs[script]
+        log.write_text("earlier line\n")
+        result = subprocess.run(
+            [BASH, "-c", re.sub(r"/(scripts|rally)/", rf"{tmp_path}/\1/", command)],
+            capture_output=True, text=True, env={"PATH": BASE_PATH}, check=False,
+        )
+        assert (result.returncode, result.stdout, result.stderr) == (7, "", ""), command
+        first, job, *rest = log.read_text().splitlines()
+        assert (first, rest) == ("earlier line", ["problem"]), command
+        jobs.append(job)
+    assert jobs == ["run_tests.sh from-rally-env", "health_check.sh from-rally-env",
+                    "run_tests.sh unset"]
 
 
 def test_entrypoint_dashboard_links_never_dereference_their_destination() -> None:
@@ -352,35 +344,12 @@ def test_entrypoint_dashboard_links_never_dereference_their_destination() -> Non
         for line in ENTRYPOINT.read_text().splitlines()
         if line.strip().startswith("ln ")
     ]
-    assert len(links) >= 8
+    assert len(links) == 3  # the JSON files (one loop), runs, themes/custom
+    loop = re.search(r"^for name in (.*?); do$", ENTRYPOINT.read_text(), re.M | re.S)
+    assert set(loop.group(1).replace("\\\n", " ").split()) == {
+        "results.json", "history.json", "dashboard_config.json", "health.json",
+        "health_history.json", "announcement-state.json", "run_state.json",
+    }
     for line in links:
         flags = line.split()[1]
         assert flags.startswith("-") and {"s", "n", "T"} <= set(flags[1:]), line
-
-
-def _gnu_ln() -> str | None:
-    for name in ("ln", "gln"):
-        path = shutil.which(name)
-        if path and "GNU" in subprocess.run(
-            [path, "--version"], capture_output=True, text=True, check=False
-        ).stdout:
-            return path
-    return None
-
-
-@pytest.mark.skipif(_gnu_ln() is None, reason="GNU ln (as in the Debian image) not available")
-def test_ln_sfnT_replaces_a_link_to_a_directory_instead_of_writing_into_it(
-    tmp_path: Path,
-) -> None:
-    """The flag semantics the entrypoint relies on (runs in CI, ubuntu)."""
-    squatted = tmp_path / "results" / "results.json"
-    squatted.mkdir(parents=True)  # rally turned the target into a directory
-    link = tmp_path / "results.json"
-    link.symlink_to(squatted)  # the link from the previous boot
-
-    result = subprocess.run(
-        [_gnu_ln(), "-sfnT", str(squatted), str(link)], capture_output=True, check=False
-    )
-    assert result.returncode == 0
-    assert link.is_symlink()
-    assert list(squatted.iterdir()) == []

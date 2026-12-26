@@ -91,10 +91,10 @@ docker compose pull
 docker compose up -d
 ```
 
-Override the image with the `RALLY_MONITOR_IMAGE` environment variable to pin a specific tag. Available tags: `latest` (default branch), the branch name, version tags (`vX.Y.Z`), and the commit SHA:
+Override the image with the `RALLY_MONITOR_IMAGE` environment variable to pin a specific tag. Available tags: `latest` (default branch), the branch name, version tags (`X.Y.Z`, `X.Y`), and the short commit SHA (`sha-<commit>`):
 
 ```bash
-RALLY_MONITOR_IMAGE=ghcr.io/ching-kuo/openstack-rally-monitor:v1.2.3 docker compose up -d
+RALLY_MONITOR_IMAGE="ghcr.io/ching-kuo/openstack-rally-monitor:sha-<commit>" docker compose up -d
 ```
 
 To build locally instead of pulling (the built image is tagged with the same name):
@@ -168,7 +168,6 @@ The container exits at startup (naming the missing variables, never their values
 | `UPTIME_WINDOW_DAYS` | `30` | Window in days for the dashboard uptime percentages; decimal integer `1..36500` (`0` is raised to `1` and larger values clamped, with a warning) |
 | `RALLY_NOVA_FLAVOR` | `m1.tiny` | Flavor name for Nova scenarios |
 | `RALLY_NOVA_IMAGE` | `cirros-0.6.2-x86_64-disk` | Image name for Nova scenarios |
-| `RALLY_NEUTRON_NETWORK_CIDR` | `10.99.0.0/24` | CIDR for Neutron test networks |
 | `RGW_ADMIN_URL` | — | RGW admin API endpoint (enables RGW orphan detection/purge) |
 | `RGW_ACCESS_KEY` | — | S3 access key for RGW admin user (`buckets=*;users=*` caps) |
 | `RGW_SECRET_KEY` | — | S3 secret key for RGW admin user |
@@ -179,6 +178,7 @@ The container exits at startup (naming the missing variables, never their values
 | `NOTIFY_DASHBOARD_URL` | — | Optional dashboard URL embedded in the notification payload / chat message |
 | `EXPORTER_HOST_PORT` / `DASHBOARD_HOST_PORT` | `9101` / `8080` | Compose-only host ports for the `127.0.0.1` mappings (falling back to `EXPORTER_PORT` / `DASHBOARD_PORT` from the same place). Set in the shell or `docker/.env`, not the root `.env` (see Configure Prometheus) |
 | `EXPORTER_PORT` / `DASHBOARD_PORT` | `9101` / `8080` | In-container listener ports, decimal integer `1..65535`. Pinned by the compose file; only meaningful when running the image without compose |
+| `RALLY_DEBUG` | `false` | Set to `true` for verbose rally task logging |
 
 The entrypoint validates every numeric setting above. A malformed schedule interval, timeout or port (for example `5m`) stops the container at startup. The three day counts never do: an out-of-range day count is clamped and a malformed one (for example `30d`) falls back to its default, both with a warning, so a value that ran before validation existed cannot crash-loop the container. Scripts started directly (cron, `docker exec`) apply the same fallbacks to day counts and to the health-check interval and timeout rather than aborting mid-run.
 
@@ -202,12 +202,12 @@ Each service has a dedicated YAML scenario in `rally/scenarios/`. The monitored 
 
 ## Prometheus Metrics
 
-All metrics are exposed on `:9101/metrics`. Alongside the existing `rally_task_*`, `rally_service_status`, `rally_*_orphaned_resources`, `rally_rgw_*`, and `rally_data_valid` gauges, the API health check and announcement state add:
+All metrics are exposed on `:9101/metrics`. Besides the `rally_task_*`, `rally_service_status`, `rally_*_orphaned_resources`, `rally_rgw_*`, and `rally_data_valid` gauges, the exporter provides:
 
 | Metric | Labels | Meaning |
 |--------|--------|---------|
 | `rally_api_up` | `service` | API health check reachable (1) or down (0). `degraded` (slow but reachable) counts as **up** — this gauge measures reachability, not speed |
-| `rally_api_latency_milliseconds` | `service` | Latency of the last health check. This is where a `degraded` service is visible — alert here for latency-based warnings |
+| `rally_api_latency_milliseconds` | `service` | Latency of the last health check (the API round trip). This is where a `degraded` service is visible — alert here for latency-based warnings |
 | `rally_api_overall_up` | — | Overall API health, **fail-closed**: `up`/`degraded` → 1; everything else → 0 — `down`, `unknown`/missing overall (e.g. the seed `health.json` on a fresh volume, or a corrupt/missing file), and any unrecognized value. Semantics: `1` = the most recent health data reports overall reachability; `0` = down OR no valid signal. When the health pipeline breaks, the per-service `rally_api_up` series vanish (so they cannot fire `== 0`) and only this gauge can still signal the loss — see `RallyApiSignalLost`. A `health.json` older than three health-check intervals counts as stale: per-service series are dropped and this gauge reads 0 |
 | `rally_api_last_check_timestamp` | — | Epoch time of the last health check the exporter read; kept while `health.json` is missing or corrupt, 0 until a first check is seen (so a fresh container does not alert); drives `RallyApiHealthStale` |
 | `rally_api_stale_after_seconds` | — | Age after which `health.json` counts as stale: three health-check intervals (45 min at the default), never less than one interval plus `HEALTH_CHECK_TIMEOUT` + 60 s |
@@ -216,7 +216,7 @@ All metrics are exposed on `:9101/metrics`. Alongside the existing `rally_task_*
 | `rally_run_setup_ok` | — | 0 when the last run aborted during setup, before any test (its summary carries a top-level `error`: `deployment_setup_failed` or `task_args_write_failed`), else 1. Such a run also clears the per-service series and sets `rally_overall_success` and `rally_run_duration_seconds` to 0. Only meaningful while `rally_data_valid` is 1 |
 | `rally_announcement_active` | `type` | Count of currently-active announcements per type; all three labels (`incident`, `maintenance`, `scheduled`) are always emitted (0 when none) |
 | `rally_maintenance_mode` | — | 1 when any `maintenance`-type announcement is active, else 0 (drives the optional alert inhibition below) |
-| `rally_cleanup_scan_ok` | — | 1 when every OpenStack orphan listing in the last `cleanup_monitor.sh` scan succeeded, 0 when any list call failed or returned unparseable output (`openstack_scan_status`/`openstack_scan_errors` in `cleanup_metrics.json`). A failed listing reads as 0 orphans for its type, so the orphan gauges cannot be trusted while this is 0; drives `RallyCleanupScanDegraded`. Resource types of services outside `RALLY_SERVICES` (keystone is always scanned), or with no endpoint in the service catalog, are skipped, not errors |
+| `rally_cleanup_scan_ok` | — | 1 when every OpenStack orphan listing in the last `cleanup_monitor.sh` scan succeeded, 0 when any list call failed or returned unparseable output (`openstack_scan_status`/`openstack_scan_errors` in `cleanup_metrics.json`). A failed listing reads as 0 orphans for its type, so the orphan gauges cannot be trusted while this is 0; drives `RallyCleanupScanDegraded`. Every resource type is scanned whatever `RALLY_SERVICES` says; one with no endpoint in the service catalog is skipped only when its service is outside `RALLY_SERVICES`, and is an error otherwise |
 
 Uptime is intentionally **dashboard-only** — derive it Prometheus-side with `avg_over_time(rally_api_up[30d])` rather than scraping a dedicated gauge.
 
@@ -243,7 +243,7 @@ Defined in `prometheus/rally_alerts.yml`.
 | `RallyRunSetupFailed` | critical | The last run aborted during setup, before any test — `error` in `latest_summary.json` says which step (`deployment_setup_failed`: Keystone auth or `OS_AUTH_URL`; `task_args_write_failed`: `/results` not writable) |
 | `RallyOverallFailure` | critical | One or more services failing (an aborted run is left to `RallyRunSetupFailed`) |
 
-`RallyApiDown` fires on `rally_api_up == 0` with `for: 20m` (two consecutive 15-minute health checks), making it the fastest available outage signal — far ahead of the ~4-hour Rally cadence. A `degraded` (slow-but-reachable) service keeps `rally_api_up == 1`, so alert on `rally_api_latency_milliseconds` if you want a latency-based warning. `RallyApiSignalLost` (warning, `for: 60m`) is the fail-closed companion: `rally_api_overall_up` is `0` on a real overall outage AND when the health pipeline itself breaks (corrupt or missing `health.json`). In the broken-pipeline case the per-service `rally_api_up` series are absent and cannot fire `RallyApiDown`, so this catch-all is the only signal that survives a blind exporter — `RallyApiDown` stays the page-worthy critical, `RallyApiSignalLost` stays a warning. The exporter also treats a `health.json` older than three check intervals as stale (the checker uses a 30 s per-request API timeout, `health_check.sh` kills a run after `HEALTH_CHECK_TIMEOUT` (300 s), and cron is a supervised process), so a stalled pipeline reaches this alert too; `RallyApiHealthStale` names that case specifically.
+`RallyApiDown` waits 20 minutes, i.e. two consecutive 15-minute health checks, making it the fastest available outage signal — far ahead of the ~4-hour Rally cadence. `RallyApiDown` is the page-worthy critical; its fail-closed companion `RallyApiSignalLost`, the only signal that survives a blind exporter, stays a warning. A stalled health pipeline reaches it too, because a stale `health.json` reads as 0, and `RallyApiHealthStale` names that case specifically. A stall is unlikely: the checker uses a 30 s per-request API timeout, `health_check.sh` kills a run after `HEALTH_CHECK_TIMEOUT` (300 s), and cron is a supervised process.
 
 Every alert carries a `runbook` annotation. Purge runbooks always preview with a dry run (`docker exec -u rally rally-monitor /scripts/purge_orphans.sh`) before `--confirm`.
 
@@ -252,8 +252,6 @@ Every alert carries a `runbook` annotation. Purge runbooks always preview with a
 `RallyTestFailure`, `RallyServiceDown`, and `RallySLABreach` ship with commented-out maintenance-inhibition variants. Uncomment the `… unless on(job, instance) rally_maintenance_mode == 1` form of each `expr` to suppress these flappy alerts while an operator has posted a `maintenance`-type announcement, so a single `announce.sh post --type maintenance` silences both the dashboard banner and the alerts during a planned window. `rally_maintenance_mode` carries only the scrape labels (`job`, `instance`), so the `unless` matches `on(job, instance)` — the same reason the labeled test alerts guard with `and on(job, instance) rally_data_valid == 1` (a bare `and` compares every label and never matches a `service`-labeled series).
 
 The rules have promtool unit tests in `prometheus/rally_alerts_test.yml`: `promtool test rules prometheus/rally_alerts_test.yml` (the pytest suite runs them when `promtool` is on `PATH`).
-
-> **Health-check latency baseline caveat:** as of this version the health check uses a single authenticated openstacksdk session instead of six per-service CLI invocations, so `rally_api_latency_milliseconds` now measures the API round-trip rather than ~1–3 s of CLI startup + token issuance. Latency values **step down** at upgrade — re-baseline any latency alerts tuned against the previous CLI-based numbers.
 
 ### Orphan severity rationale
 
@@ -404,8 +402,6 @@ docker exec rally-monitor tail -f /rally/logs/rally-tests.log
 docker exec rally-monitor tail -f /rally/logs/health-check.log
 ```
 
-> **Orphan prefixes:** `s_rally_*` resources are created by scenario plugins and cleaned up during the test. `c_rally_*` resources are created by context plugins (projects, users, networks) and cleaned up after the task completes. Both are detected by `cleanup_monitor.sh` and removable via `purge_orphans.sh`, but reported at different severities — see the alert table above.
-
 ## Troubleshooting
 
 ### Red dashboard or empty service cards
@@ -423,12 +419,7 @@ A red header with no service cards, or a "The run failed before any service was 
 
    A `401` / `Unauthorized` there is Keystone refusing the token request: check `OS_AUTH_URL`, the user/project names and domains, and the password. Intermittent 401s that come and go between runs point at Keystone itself, not at the monitor.
 3. **Placeholder credentials.** If `.env` still holds the `env.sample` values (`OS_PASSWORD=changeme`, an `OS_AUTH_URL` containing `your-openstack-api`), the boot log carries a `WARNING` saying so. Fill in real values and recreate the container (`docker compose up -d`).
-4. **File ownership.** Run every script with `docker exec -u rally ...`. Run directories that a root run of an older image left root-owned cannot be pruned or rewritten by the `rally` user; the boot log names them, and one host-side command fixes them:
-
-   ```bash
-   docker volume ls | grep rally-results
-   docker run --rm -v <volume>:/results busybox chown -R 1500:0 /results
-   ```
+4. **File ownership.** Run every script with `docker exec -u rally ...`. Run directories that a root run of an older image left root-owned cannot be pruned or rewritten by the `rally` user; the boot log names them, and the host-side command under [Useful Commands](#useful-commands) fixes them.
 
 After fixing the cause, trigger a run (`docker exec -u rally rally-monitor /scripts/run_tests.sh`) instead of waiting for the next scheduled one. If the dashboard shows "Can't reach server", the browser could not load `results.json` and is showing the last data it had; check that the container is running and its dashboard port is reachable.
 
@@ -436,7 +427,7 @@ After fixing the cause, trigger a run (`docker exec -u rally rally-monitor /scri
 
 `.github/workflows/build-push.yml` runs two gate jobs before the build. The `test` job runs `shellcheck` and the full pytest suite (`exporter/`, `dashboard/`, `scripts/`) on Python 3.14 — matching the `python:3.14-slim` runtime — with a pinned, checksum-verified `promtool` installed so the alert-rule unit tests run too. The `audit` job runs `pip-audit` (itself installed from a hashed lock, `.github/ci/requirements-audit.txt`) against the image's hashed lockfile and fails on any known vulnerability; it also runs weekly on a schedule, which only audits and never builds or pushes. The test dependencies are installed constrained to the image lock, so the suites run against the image's transitive versions. The `build-push` job declares `needs: [test, audit]`, so a failure in either blocks the image build and publication entirely. Images are pushed to GitHub Container Registry (`ghcr.io/<owner>/<repo>`) on push to `main`, on `v*` tags, and via manual dispatch; pull requests build only (no push). Every action is pinned to a full commit SHA (the release tag is in a trailing comment).
 
-Dependencies are pinned for reproducible images. The image's direct pins (the exporter's `flask`, `prometheus-client` and `gunicorn`, and the OpenStack toolchain `rally-openstack`, `rally`, `python-openstackclient`) live only in `docker/requirements.in`, and `docker/requirements.txt` is the pip-compile lockfile generated from it: every transitive package is pinned and SHA-256-hashed, and the Dockerfile installs it with `--require-hashes` from wheels only, so the image needs no C toolchain. After changing a direct pin, regenerate the lock with the command documented in `docker/requirements.in`; `exporter/test_requirements_lock.py` fails if the two disagree. `exporter/requirements.txt` names the exporter packages unpinned and constrains them with `-c ../docker/requirements.txt`, so a local `pip install -r requirements.txt` gets exactly the image's versions (in pip's `--require-hashes` mode, because the lock carries hashes). The base image is pinned by digest. `.github/dependabot.yml` opens weekly PRs (pip for `/docker`, which regenerates the lock in the same PR because the pins live in an `.in` file — the only case where Dependabot re-runs pip-compile — and `exporter/test_requirements_lock.py` fails any PR that leaves the pins and the lock out of step; `pytest` in `/exporter`; `pip-audit` in `/.github/ci`; the docker base image; and GitHub Actions), each running through the gates above, and all but the base image waiting out a 14-day release cooldown (base-image digests get no advisory-based security updates, so they are not delayed), so version drift is always a reviewed, tested change rather than something that happens silently on a rebuild. The vendored Chart.js and Inter font (SHA-256-pinned in the Dockerfile) and the CI `promtool` version are outside Dependabot's reach and are bumped by hand.
+Dependencies are pinned for reproducible images. To change one, edit the direct pin in `docker/requirements.in` and regenerate the hashed lock (`docker/requirements.txt`) with the command documented there; `exporter/test_requirements_lock.py` fails if the two disagree. Dependabot opens weekly bump PRs that run through the gates above; the vendored Chart.js and Inter font (SHA-256-pinned in the Dockerfile) and the CI `promtool` version are bumped by hand. The CI section of `CLAUDE.md` has the full policy and its reasons.
 
 To run the suite locally (`python -m pytest exporter/ dashboard/ scripts/`), **bash >= 4 must be on `PATH`** — the script-suite tests resolve bash via `shutil.which("bash")` and the scripts use `mapfile` (a bash 4 builtin). macOS ships bash 3.2 at `/bin/bash`, so `brew install bash` and ensure it precedes `/bin/bash` on `PATH`.
 
